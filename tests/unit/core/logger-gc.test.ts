@@ -1,8 +1,8 @@
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { closeLogger, configureLogger, gcOldLogs } from '../../../src/core/logger';
+import { closeLogger, configureLogger, flushLogger, gcOldLogs, log } from '../../../src/core/logger';
 
 const dirs: string[] = [];
 afterEach(async () => {
@@ -89,5 +89,35 @@ describe('gcOldLogs', () => {
     expect(lines[lines.length - 1]).toBe(line(59_999).trim());
     // A small one is left as it is.
     expect(await readFile(join(dir, 'daemon', 'daemon-stderr.log'), 'utf8')).toBe(line(1));
+  });
+
+  it.skipIf(process.platform === 'win32')('keeps logs readable by the owner only: new files 0600, existing ones tightened', async () => {
+    const mode = async (p: string) => (await stat(p)).mode & 0o777;
+    const dir = await logsWith({ 'bridge-20261021.jsonl': 10, 'notes.txt': 10 });
+    await mkdir(join(dir, 'daemon'));
+    await writeFile(join(dir, 'daemon', 'daemon-stdout.log'), 'x');
+    await writeFile(join(dir, 'daemon', 'daemon-stderr.log'), 'x');
+    await chmod(dir, 0o755);
+    await chmod(join(dir, 'daemon'), 0o755);
+    for (const p of ['bridge-20261021.jsonl', 'notes.txt', 'daemon/daemon-stdout.log', 'daemon/daemon-stderr.log']) {
+      await chmod(join(dir, p), 0o644);
+    }
+    configureLogger({ logsDir: dir, retentionDays: 30, maxTotalBytes: 1_000_000, now: () => NOW });
+
+    await gcOldLogs();
+    expect(await mode(dir)).toBe(0o700);
+    expect(await mode(join(dir, 'daemon'))).toBe(0o700);
+    expect(await mode(join(dir, 'bridge-20261021.jsonl'))).toBe(0o600);
+    expect(await mode(join(dir, 'daemon', 'daemon-stdout.log'))).toBe(0o600);
+    expect(await mode(join(dir, 'daemon', 'daemon-stderr.log'))).toBe(0o600);
+    // Not a log of ours: left as it is.
+    expect(await mode(join(dir, 'notes.txt'))).toBe(0o644);
+
+    const fresh = join(dir, 'fresh');
+    configureLogger({ logsDir: fresh, now: () => NOW });
+    log.debug('logger', 'probe');
+    await flushLogger();
+    expect(await mode(fresh)).toBe(0o700);
+    expect(await mode(join(fresh, 'bridge-20261022.jsonl'))).toBe(0o600);
   });
 });

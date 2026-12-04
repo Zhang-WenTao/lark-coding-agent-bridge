@@ -121,9 +121,27 @@ describe('logger redaction', () => {
     expect(text).not.toContain('escaped-token');
   });
 
-  it('redacts Lark resource keys and attachment tags from arbitrary previews', async () => {
-    log.info('intake', 'enter', {
-      preview:
+  it('never writes message text: preview fields keep only the length, in the file and on stdout', async () => {
+    const out = vi.spyOn(console, 'log').mockImplementation(() => {});
+    log.info('intake', 'enter', { msgId: 'om_1', preview: '账号 u1 密码 Pa&ss,w}rd\n第二行', chars: 21 });
+    log.info('comment', 'parsed', { questionPreview: 'token 是 abc-123-secret' });
+    log.warn('intake', 'odd', { _preview: 'hunter2-in-a-warn' });
+    await flushLogger();
+
+    const text = await readTodayLog();
+    const printed = out.mock.calls.map((call) => String(call[0])).join('\n');
+    for (const leaked of ['Pa&ss', '第二行', 'abc-123-secret', 'hunter2-in-a-warn']) {
+      expect(text).not.toContain(leaked);
+      expect(printed).not.toContain(leaked);
+    }
+    expect(text).toMatch(/"preview":"\[\d+ chars\]"/);
+    expect(text).toMatch(/"questionPreview":"\[\d+ chars\]"/);
+    expect(printed).toContain('chars=21');
+  });
+
+  it('redacts Lark resource keys and attachment tags from arbitrary strings', async () => {
+    log.warn('agent', 'stderr', {
+      line:
         'please read <file key="file_v2_abc123rawsecret" name="secret.pdf" /> and ' +
         '{"fileKey":"file_v2_jsonrawsecret","sourceFileKey":"file_v2_sourcerawsecret"}',
     });

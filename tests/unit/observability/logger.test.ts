@@ -86,7 +86,7 @@ describe('profile logger observability', () => {
       scope: 'oc_chat:omt_topic_abcdef',
       sender: 'ou_sender_123456',
       msgId: 'om_msg_654321',
-      preview: 'hello',
+      chars: 5,
     });
     log.info('run', 'started', {
       scope: 'oc_chat:omt_topic_abcdef',
@@ -110,7 +110,7 @@ describe('profile logger observability', () => {
     log.warn('outbound', 'markdown-stream-fallback', { err: 'cardid is invalid' });
 
     expect(out.mock.calls.map((call) => String(call[0]))).toEqual([
-      '▸ topic/- scope=abcdef sender=...123456 msg=654321: hello',
+      '▸ topic/- scope=abcdef sender=...123456 msg=654321 chars=5',
       '  ▶ run start scope=abcdef run=123456 queue=7ms',
       '  ✓ run normal scope=abcdef run=123456 duration=3m22s',
       '  ◇ cot created message=456789 cot=123456',

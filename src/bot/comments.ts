@@ -146,7 +146,7 @@ export async function handleCommentMention(deps: CommentDeps): Promise<void> {
   log.info('comment', 'parsed', {
     commentScopeId: runScopeId,
     isWhole: ctx.isWhole,
-    questionPreview: preview(ctx.question),
+    questionChars: ctx.question.length,
     hasQuote: Boolean(ctx.quote),
   });
   const prompt = buildCommentPrompt(target, ctx);
@@ -812,8 +812,4 @@ async function postCommentReply(
   // fresh top-level comment. When we already know it's whole-document, skip
   // the doomed probe with `topLevel`.
   await channel.comments.reply(target, evt.commentId, text, { topLevel: opts.isWhole });
-}
-
-function preview(text: string): string {
-  return text.length > 80 ? `${text.slice(0, 80)}…` : text;
 }

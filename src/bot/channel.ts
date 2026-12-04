@@ -1292,7 +1292,6 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     pool,
     autoResumer,
   } = deps;
-  const preview = msg.content.length > 80 ? `${msg.content.slice(0, 80)}…` : msg.content;
   // Resolve scope (and underlying chat mode) once at intake — every
   // downstream consumer keys off these.
   const resolvedMode = await chatModeCache.resolve(channel, msg.chatId);
@@ -1341,7 +1340,8 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     threadId,
     msgId: msg.messageId,
     sender: msg.senderId,
-    preview,
+    // 正文不进日志（私聊里可能有口令），和 outbound.sent 一样只记字数。
+    chars: msg.content.length,
     resources: msg.resources.length,
   });
   if (deps.recalled?.has(msg.messageId)) {

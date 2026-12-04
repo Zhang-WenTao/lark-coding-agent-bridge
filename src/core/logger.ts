@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createWriteStream, mkdirSync, type WriteStream } from 'node:fs';
-import { open, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, open, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { telemetry } from './telemetry';
 
@@ -29,6 +29,10 @@ const DEFAULT_MAX_TOTAL_BYTES =
 const DAEMON_LOG_FILES = ['daemon-stdout.log', 'daemon-stderr.log'];
 const DAEMON_LOG_MAX_BYTES = 5 * 1024 * 1024;
 const DAEMON_LOG_KEEP_BYTES = 1024 * 1024;
+
+/** Logs are for the bridge's own user only: other accounts on the host must not read them. */
+const LOG_DIR_MODE = 0o700;
+const LOG_FILE_MODE = 0o600;
 
 /** How often a long-running bridge re-runs {@link gcOldLogs} (it also runs on start). */
 const LOG_GC_INTERVAL_MS = 6 * 3_600_000;
@@ -111,8 +115,8 @@ function getStream(): WriteStream | null {
     }
   }
   try {
-    mkdirSync(dir, { recursive: true });
-    stream = createWriteStream(join(dir, logFileName(today)), { flags: 'a' });
+    mkdirSync(dir, { recursive: true, mode: LOG_DIR_MODE });
+    stream = createWriteStream(join(dir, logFileName(today)), { flags: 'a', mode: LOG_FILE_MODE });
     currentDate = today;
     return stream;
   } catch {
@@ -159,6 +163,13 @@ const RAW_PAYLOAD_KEYS = new Set([
 ]);
 
 const RESOURCE_ID_KEYS = new Set(['fileKey', 'sourceFileKey']);
+
+/**
+ * Message text never goes into a log: a DM can carry a password, and the
+ * logs are read by people and tools that should not see it. Callers log
+ * `chars` instead; these keys are a backstop that keeps only the length.
+ */
+const MESSAGE_TEXT_KEYS = new Set(['preview', 'questionPreview']);
 
 const ID_KEYS = new Set([
   'chatId',
@@ -236,6 +247,9 @@ function sanitizeLogValue(
   const normalizedKey = key.startsWith('_') ? key.slice(1) : key;
   if (value === undefined) return undefined;
   if (RAW_PAYLOAD_KEYS.has(normalizedKey)) return '[REDACTED]';
+  if (MESSAGE_TEXT_KEYS.has(normalizedKey)) {
+    return typeof value === 'string' ? `[${value.length} chars]` : '[REDACTED]';
+  }
   if (/token|secret|authorization/i.test(normalizedKey)) return '[REDACTED]';
   if (/attachment.*path|media.*path|^(cwd|cwdRealpath|path|absPath)$/i.test(normalizedKey)) {
     return '[REDACTED_PATH]';
@@ -425,8 +439,8 @@ function formatStdout(
     const scope = shortId(fields.scope);
     const sender = fields.sender ?? '-';
     const msg = shortId(ctx.msgId ?? fields.msgId ?? fields._msgId);
-    const preview = fields.preview ?? '';
-    return `▸ ${mode}/${c} scope=${scope} sender=${sender} msg=${msg}: ${preview}`;
+    const chars = fields.chars ?? '-';
+    return `▸ ${mode}/${c} scope=${scope} sender=${sender} msg=${msg} chars=${chars}`;
   }
   if (phase === 'intake' && event === 'command') {
     const scope = shortId(fields.scope);
@@ -748,6 +762,7 @@ export async function gcOldLogs(): Promise<number> {
   } catch {
     return 0;
   }
+  await tightenLogPermissions(dir, entries);
   const cutoff = loggerOptions.now().getTime() - loggerOptions.retentionDays * 86_400_000;
   const today = logFileName(todayKey());
   const kept: Array<{ name: string; size: number }> = [];
@@ -828,6 +843,32 @@ async function trimDaemonLogs(dir: string): Promise<number> {
     }
   }
   return trimmed;
+}
+
+/**
+ * Files created before the bridge set modes (and the daemon logs, which
+ * launchd / systemd create with the default umask) are tightened here, on
+ * start and on every collection. Best-effort; Windows has no POSIX modes.
+ */
+async function tightenLogPermissions(dir: string, entries: string[]): Promise<void> {
+  if (process.platform === 'win32') return;
+  const daemonDir = join(dir, 'daemon');
+  const targets: Array<[string, number]> = [
+    [dir, LOG_DIR_MODE],
+    [daemonDir, LOG_DIR_MODE],
+    ...entries.filter((name) => /^bridge-\d{8}\.jsonl$/.test(name)).map((name): [string, number] => [join(dir, name), LOG_FILE_MODE]),
+  ];
+  const daemonEntries = await readdir(daemonDir).catch(() => [] as string[]);
+  for (const name of daemonEntries) {
+    if (name.endsWith('.log')) targets.push([join(daemonDir, name), LOG_FILE_MODE]);
+  }
+  for (const [path, mode] of targets) {
+    try {
+      if (((await stat(path)).mode & 0o777) !== mode) await chmod(path, mode);
+    } catch {
+      /* absent or not ours — skip */
+    }
+  }
 }
 
 async function removeQuietly(path: string): Promise<boolean> {
