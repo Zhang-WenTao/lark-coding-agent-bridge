@@ -235,6 +235,9 @@ import { mediaPlaceholders } from './media-placeholders';
 import { OWNER_BRIEF_INSTRUCTION, planOwnerNotice, stripBriefMarker } from '../card/owner-notify';
 import { FINAL_CARD_TITLE_INSTRUCTION } from '../card/title-marker';
 import { resumeRequestIn, scheduledResumeInstruction } from '../card/resume-marker';
+import { agentCronInstruction, cronRequestsIn, type CronNote } from '../card/cron-marker';
+import { AGENT_CRON_LIMITS, agentCronListing, applyAgentCron } from './agent-cron';
+import { jobScopeId } from '../scheduler/runner';
 import { readAgentQuota, reportedFiveHourWindow } from '../agent/quota';
 import { planLongRunNotice, sendLongRunNotice } from './long-run-notice';
 import {
@@ -2197,6 +2200,10 @@ async function prepareBatchPrompt(
     ...(getMessageReplyMode(controls.cfg) === 'final-card' ? [FINAL_CARD_TITLE_INSTRUCTION] : []),
     // 按约定暂停: the owner's tasks may be paused on purpose and picked up later (bot/scheduled-resume).
     ...(ownerRun && deps.autoResumer ? [scheduledResumeInstruction(scheduledPending(deps.autoResumer, scope))] : []),
+    // 定时任务: the agent manages the owner's jobs with markers, and is shown them (bot/agent-cron).
+    ...(ownerRun && controls.scheduler
+      ? [ownerCronInstruction(controls, chatId, firstMsg.chatType === 'p2p')]
+      : []),
     ...(editedIds.length > 0 ? [editInstruction(editedIds)] : []),
     ...(waitingOrigins.length > 0
       ? [backgroundTasksInstruction(waitingOrigins, executor.backgroundTasks(scope))]
@@ -2659,10 +2666,63 @@ async function submitBatchRun(
     runResume ??= { decision: decideResume(raw) };
     return runResume.decision;
   };
-  /** The run's finished state with what became of its marker, for every reply mode to show. */
+  // 定时任务: `[[CRON_…]]` lines in the answer (bot/agent-cron). Applied once,
+  // on the finished run, so the notes on the reply say what was done.
+  const cronFor = (raw: RunState): CronNote[] | undefined => {
+    const requests = cronRequestsIn(raw);
+    if (requests.length === 0) return undefined;
+    const outcome = applyAgentCron({
+      requests,
+      ownerRun,
+      ownerId: lastMsg.senderId,
+      host: controls.scheduler,
+      here: {
+        chatId,
+        chatType: mode,
+        ...(threadId ? { threadId } : {}),
+        anchorMessageId: lastMsg.messageId,
+        ...(cwd ? { cwd } : {}),
+      },
+      knownChats: controls.knownChats ?? [],
+      input: prompt,
+      now: Date.now(),
+      interrupt: (jobId) => deps.activeRuns?.interrupt(jobScopeId(jobId)) ?? false,
+    });
+    for (const entry of outcome.audit) {
+      controls.audit?.append({
+        kind: 'tool',
+        event: 'agent-cron',
+        actorId: lastMsg.senderId,
+        source: 'im',
+        scopeId: scope,
+        chatId,
+        tool: `cron.${entry.action}`,
+        summary: entry.summary,
+        ok: entry.ok,
+        messageId: lastMsg.messageId,
+        ...(entry.jobId ? { jobId: entry.jobId } : {}),
+        ...(entry.chatId && entry.chatId !== chatId ? { targetChatId: entry.chatId } : {}),
+      });
+    }
+    log.info('agent-cron', 'applied', {
+      scope,
+      actions: outcome.audit.length,
+      rejected: outcome.audit.filter((a) => !a.ok).length,
+    });
+    return outcome.notes;
+  };
+  let runCron: { notes: CronNote[] | undefined } | undefined;
+  const runCronNotes = (raw: RunState): CronNote[] | undefined => {
+    if (raw.terminal !== 'done') return undefined;
+    runCron ??= { notes: cronFor(raw) };
+    return runCron.notes;
+  };
+  /** The run's finished state with what became of its markers, for every reply mode to show. */
   const withResume = (state: RunState): RunState => {
     const note = runResumeDecision(state)?.note;
-    return note ? { ...state, resume: note } : state;
+    const cron = runCronNotes(state);
+    if (!note && !cron) return state;
+    return { ...state, ...(note ? { resume: note } : {}), ...(cron ? { cron } : {}) };
   };
   const applyResume = (decision: ScheduledResumeDecision | undefined, via: 'run' | 'background-turn'): void => {
     if (!decision || !autoResumer) return;
@@ -2764,10 +2824,14 @@ async function submitBatchRun(
   // started reported back) go out as a follow-up reply to the same message.
   run.deliverBackgroundTurn = async (turn) => {
     // A `[[RESUME_…]]` line in a turn the agent ran on its own is decided on that turn.
-    const turnResume =
-      turn.kind === 'turn' ? decideResume(finalizeIfRunning(turn.events.reduce(reduce, initialState))) : undefined;
+    const turnRaw = turn.kind === 'turn' ? finalizeIfRunning(turn.events.reduce(reduce, initialState)) : undefined;
+    const turnResume = turnRaw ? decideResume(turnRaw) : undefined;
     const turnNote = turnResume?.note;
-    const state = backgroundTurnState(turn, turnNote ? (s) => filterForPrefs({ ...s, resume: turnNote }) : filterForPrefs, {
+    // So are `[[CRON_…]]` lines.
+    const turnCron = turnRaw ? cronFor(turnRaw) : undefined;
+    const withTurnNotes = (s: RunState): RunState =>
+      filterForPrefs({ ...s, ...(turnNote ? { resume: turnNote } : {}), ...(turnCron ? { cron: turnCron } : {}) });
+    const state = backgroundTurnState(turn, turnNote || turnCron ? withTurnNotes : filterForPrefs, {
       finalAnswerOnly: !separateFinalReply && answerOnlyReply(replyMode, controls.cfg),
     });
     if (state) {
@@ -3745,4 +3809,15 @@ function withoutLedgerLines(state: RunState): RunState {
   const finalText = state.finalText !== undefined ? stripLedgerLines(state.finalText) : undefined;
   if (finalText !== state.finalText) changed = true;
   return changed ? { ...state, blocks, finalText } : state;
+}
+
+/** The agent cron instruction for an owner run, with the jobs it may tell the owner about. */
+function ownerCronInstruction(controls: Controls, chatId: string, ownerPrivate: boolean): string {
+  const listing = agentCronListing({
+    jobs: controls.scheduler?.jobs.list() ?? [],
+    hereChatId: chatId,
+    ownerPrivate,
+    knownChats: controls.knownChats ?? [],
+  });
+  return agentCronInstruction({ ...listing, limits: AGENT_CRON_LIMITS });
 }

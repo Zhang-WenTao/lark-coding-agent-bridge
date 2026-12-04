@@ -3,6 +3,7 @@ import type { CotMessagesMode, TenantBrand } from '../config/schema';
 import { log } from '../core/logger';
 import { toolHeaderText } from '../card/tool-render';
 import { stripResumeMarkers } from '../card/resume-marker';
+import { stripCronMarkers } from '../card/cron-marker';
 import type { RunState } from '../card/run-state';
 
 const ENDPOINTS: Record<TenantBrand, string> = {
@@ -335,7 +336,7 @@ export async function consumeCotEvents(
       }
       if (evt.type === 'text') {
         // `[[RESUME_…]]` lines are for the bridge (Claude sends whole text blocks, so they arrive in one piece).
-        const delta = stripResumeMarkers(evt.delta);
+        const delta = stripCronMarkers(stripResumeMarkers(evt.delta));
         if (delta !== evt.delta && !delta.trim()) continue;
         closeReasoningIfNeeded();
         if (!textStepOpen) {

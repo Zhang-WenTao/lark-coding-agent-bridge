@@ -2,6 +2,7 @@ import { maskEmails } from './mask-email';
 import { runStrings, type Locale, type RunStrings } from './i18n';
 import { pauseNotice } from './pause-notice';
 import { resumeNotice } from './resume-marker';
+import { cronNotices } from './cron-marker';
 import { backgroundLeft, type Block, type RunState, type ToolEntry } from './run-state';
 import { toolHeaderText } from './tool-render';
 
@@ -36,6 +37,7 @@ export function renderText(state: RunState, locale?: Locale): string {
     parts.push(footerLine(state.footer, t));
   }
   if (state.resume) parts.push(resumeNotice(state.resume, locale));
+  if (state.cron) parts.push(...cronNotices(state.cron));
   const background = backgroundLeft(state);
   if (background > 0) parts.push(t.backgroundRunning(background));
 

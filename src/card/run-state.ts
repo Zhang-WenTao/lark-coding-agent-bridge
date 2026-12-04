@@ -2,6 +2,7 @@ import type { AgentEvent } from '../agent/types';
 import { stripBriefMarker } from '../session/brief-marker';
 import { stripNewSessionMarker } from '../session/smart-session';
 import { stripResumeMarkers, type ResumeNote } from './resume-marker';
+import { stripCronMarkers, type CronNote } from './cron-marker';
 import { stripTitleMarker, titleOf } from './title-marker';
 
 export type ToolStatus = 'running' | 'done' | 'error';
@@ -79,6 +80,11 @@ export interface RunState {
    * line under the answer in every reply mode.
    */
   resume?: ResumeNote;
+  /**
+   * What became of the `[[CRON_…]]` lines the run ended with (see
+   * card/cron-marker, bot/agent-cron): one line each under the answer.
+   */
+  cron?: CronNote[];
 }
 
 export const initialState: RunState = {
@@ -346,7 +352,7 @@ export function stripSessionMarker(state: RunState): RunState {
   let title: string | undefined;
   const strip = (text: string, streaming = false): string => {
     title = titleOf(text) ?? title;
-    const markersOff = stripBriefMarker(stripResumeMarkers(text, streaming), streaming);
+    const markersOff = stripBriefMarker(stripCronMarkers(stripResumeMarkers(text, streaming), streaming), streaming);
     return stripNewSessionMarker(stripTitleMarker(markersOff, streaming), streaming);
   };
   const blocks = state.blocks.map((b) => {

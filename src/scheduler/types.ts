@@ -41,6 +41,8 @@ export interface ScheduledJob {
   lastRun?: JobRunRecord;
   /** Consecutive failures, reset by any successful run. Drives auto-disable. */
   failureStreak?: number;
+  /** `agent`: made by the agent's `[[CRON_ADD]]` in an owner run (bot/agent-cron), counted against its cap. */
+  origin?: 'agent';
 }
 
 export type JobSchedule =

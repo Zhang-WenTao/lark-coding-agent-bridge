@@ -3,6 +3,7 @@ import { runStrings, type Locale } from './i18n';
 import { deepMaskEmails } from './mask-email';
 import { pauseNotice } from './pause-notice';
 import { resumeNotice } from './resume-marker';
+import { cronNotices } from './cron-marker';
 import { backgroundLeft, type RunState } from './run-state';
 import { truncateTitle } from './title-marker';
 
@@ -99,6 +100,7 @@ export function finalCardStatus(state: RunState, locale?: Locale): string | unde
       const lines = [
         background > 0 ? t.backgroundRunning(background) : undefined,
         state.resume ? resumeNotice(state.resume, locale) : undefined,
+        ...cronNotices(state.cron ?? []),
       ].filter((line): line is string => line !== undefined);
       return lines.length > 0 ? lines.join(' ') : undefined;
     }
