@@ -12,7 +12,7 @@ for (const key of [
   delete process.env[key];
 }
 
-// Every batch writes a run-context file (src/bot/run-context.ts); keep the
+// Every batch writes a run-context file (src/policy/run-context.ts); keep the
 // suite's out of the live ~/.lark-channel/run-context.
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';

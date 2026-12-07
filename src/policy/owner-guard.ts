@@ -311,10 +311,23 @@ export function publicDmLimits(
   batch: readonly NormalizedMessage[],
   chatId: string,
 ): RestrictedChat | undefined {
+  return publicDmLimitsFor(
+    access,
+    batch.map((m) => m.senderId),
+    chatId,
+  );
+}
+
+/** {@link publicDmLimits} by sender id: a scheduled job is fenced by its creator. */
+export function publicDmLimitsFor(
+  access: ProfileAccess,
+  senderIds: readonly string[],
+  chatId: string,
+): RestrictedChat | undefined {
   const dm = access.publicDm;
   if (!dm?.enabled) return undefined;
   const exempt = dm.exemptUsers ?? [];
-  if (batch.length > 0 && batch.every((m) => exempt.includes(m.senderId))) return undefined;
+  if (senderIds.length > 0 && senderIds.every((id) => exempt.includes(id))) return undefined;
   const { enabled: _enabled, exemptUsers: _exempt, ...chat } = dm;
   return chat.workspace ? { ...chat, workspace: join(chat.workspace, chatId) } : chat;
 }

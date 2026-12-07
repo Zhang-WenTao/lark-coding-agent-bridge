@@ -1,3 +1,4 @@
+import { mkdirSync } from 'node:fs';
 import type { LarkChannel, MentionInfo } from '@larksuite/channel';
 import { agentAccountName } from '../agent/account';
 import { agentCapability } from '../agent/capability';
@@ -33,6 +34,17 @@ import { describeCron } from './cron';
 import { jobTitleMd, type JobRunRecord, type ScheduledJob } from './types';
 import { formatDateTime } from '../core/time-format';
 import { scopeKey } from '../core/scope-key';
+import { paths } from '../config/paths';
+import { type RunContext, writeRunContext } from '../policy/run-context';
+import {
+  guestAccessInstruction,
+  guestRunGuard,
+  publicDmLimitsFor,
+  restrictedChatGuard,
+  restrictedChatInstruction,
+  restrictedChatWorkspace,
+  type RunGuard,
+} from '../policy/owner-guard';
 
 export interface JobRunnerDeps {
   channel: LarkChannel;
@@ -88,6 +100,13 @@ export async function runScheduledJob(
   if (job.session === 'fresh') deps.sessions.clear(scopeId);
 
   const capability = agentCapability(deps.controls.profileConfig);
+  // A job someone else made runs fenced as their own messages in that chat
+  // would; the owner's run as before.
+  const ownerJob = isCreator(deps.controls, job.creatorId);
+  const fence = ownerJob ? undefined : guestJobFence(deps, job, scopeId);
+  // Owner-only scripts read who the run is for from here; without it they
+  // take the run for the owner at the host's own terminal.
+  const runContextFile = writeRunContext(paths.appDir, jobRunContext(deps, job, scopeId, ownerJob));
 
   const flow = await startRunFlow({
     scopeId,
@@ -97,7 +116,7 @@ export async function runScheduledJob(
       chatId: job.chatId,
       ...(job.threadId ? { threadId: job.threadId } : {}),
     },
-    prompt: await buildJobPrompt(deps, job, startedAt),
+    prompt: await buildJobPrompt(deps, job, startedAt, fence?.instructions ?? []),
     attachments: [],
     access,
     capability,
@@ -106,6 +125,9 @@ export async function runScheduledJob(
     ...(deps.sessionCatalog ? { sessionCatalog: deps.sessionCatalog } : {}),
     workspaces: deps.workspaces,
     executor: deps.executor,
+    ...(fence ? { guard: fence.guard } : {}),
+    ...(fence?.cwd ? { cwd: fence.cwd } : {}),
+    ...(runContextFile ? { runContextFile } : {}),
     now: Date.now(),
     observability: {
       profile: deps.controls.profile,
@@ -219,6 +241,63 @@ export async function runScheduledJob(
 }
 
 /**
+ * The fence for a job someone other than the owner made: the guard, pinned
+ * workspace and instructions their own message in that chat would get
+ * (bot/channel.ts) — the guest guard, plus a restricted chat's limits, or the
+ * public private-chat limits in their private chat.
+ */
+function guestJobFence(
+  deps: JobRunnerDeps,
+  job: ScheduledJob,
+  scopeId: string,
+): { guard: RunGuard; cwd?: string; instructions: string[] } {
+  const { profileConfig } = deps.controls;
+  const access = profileConfig.access;
+  const restrictedChat =
+    access.restrictedChats?.[job.chatId] ??
+    (job.chatType === 'p2p' ? publicDmLimitsFor(access, [job.creatorId], job.chatId) : undefined);
+  const restrictedCwd = restrictedChat ? restrictedChatWorkspace(restrictedChat) : undefined;
+  if (restrictedCwd) mkdirSync(restrictedCwd, { recursive: true });
+  const workspace = restrictedCwd ?? job.cwd ?? deps.workspaces.cwdFor(scopeId) ?? profileConfig.workspaces.default;
+  const guestGuard = guestRunGuard(access, {
+    larkChannelHome: paths.appDir,
+    grantedTools: access.guestToolGrants?.[job.creatorId] ?? [],
+    ...(workspace ? { workspace } : {}),
+    chatId: job.chatId,
+  });
+  const guard = restrictedChat ? restrictedChatGuard(guestGuard, restrictedChat) : guestGuard;
+  const guestAccess = guestAccessInstruction(guard);
+  return {
+    guard,
+    ...(restrictedCwd ? { cwd: restrictedCwd } : {}),
+    instructions: [
+      ...(restrictedChat ? [restrictedChatInstruction(restrictedChat)] : []),
+      ...(guestAccess ? [guestAccess] : []),
+    ],
+  };
+}
+
+/** Who a job's run is for, as a message's run records it (policy/run-context). */
+function jobRunContext(deps: JobRunnerDeps, job: ScheduledJob, scopeId: string, ownerJob: boolean): RunContext {
+  const chatName = job.chatType === 'p2p' ? undefined : deps.controls.knownChats?.find((c) => c.id === job.chatId)?.name;
+  return {
+    scope: scopeId,
+    chatId: job.chatId,
+    mode: job.chatType,
+    ...(job.threadId ? { threadId: job.threadId } : {}),
+    ...(chatName ? { chatName } : {}),
+    senders: [{ openId: job.creatorId, ...(job.creatorName ? { name: job.creatorName } : {}), type: 'user' }],
+    ownerRun: ownerJob,
+    publicDm:
+      job.chatType === 'p2p' && !ownerJob && Boolean(deps.controls.profileConfig.access.publicDm?.enabled),
+    messageIds: [],
+    updatedAt: new Date().toISOString(),
+    source: 'cron',
+    jobId: job.id,
+  };
+}
+
+/**
  * Deliver the finished run into the job's chat.
  *
  * A scheduled run has no message to stream a reply onto and nobody is
@@ -322,6 +401,7 @@ async function buildJobPrompt(
   deps: JobRunnerDeps,
   job: ScheduledJob,
   firedAt: number,
+  fenceInstructions: readonly string[],
 ): Promise<string> {
   const store = deps.controls.knowledge;
   // Chat memory is keyed by the *originating* chat's scope, not the job's own
@@ -344,6 +424,7 @@ async function buildJobPrompt(
   return [
     ...(knowledge ? [promptSection('bridge_knowledge', knowledge), ''] : []),
     ...(relevant ? [promptSection('relevant_notes', relevant), ''] : []),
+    ...(fenceInstructions.length > 0 ? [...fenceInstructions, ''] : []),
     `[定时任务 ${job.id}]`,
     `本次运行由 bridge 调度器在 ${formatDateTime(firedAt)} 触发（${scheduleLabel(job)}），没有人在旁边等着回答追问。`,
     '请直接完成任务并给出可以直接发到群里的结论；需要澄清的地方按最合理的假设推进，并在结论里说明假设。',

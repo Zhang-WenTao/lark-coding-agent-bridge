@@ -12,7 +12,7 @@ import type {
 } from '@larksuite/channel';
 import { createLarkChannel, normalize } from '@larksuite/channel';
 import { mkdirSync } from 'node:fs';
-import { type RunContext, writeRunContext } from './run-context';
+import { type RunContext, writeRunContext } from '../policy/run-context';
 import { entryTrackerFor } from './entry-tracker';
 import { dirname, join } from 'node:path';
 import { agentAccountName, startAgentWindowStagger } from '../agent/account';
@@ -235,8 +235,14 @@ import { mediaPlaceholders } from './media-placeholders';
 import { OWNER_BRIEF_INSTRUCTION, planOwnerNotice, stripBriefMarker } from '../card/owner-notify';
 import { FINAL_CARD_TITLE_INSTRUCTION } from '../card/title-marker';
 import { resumeRequestIn, scheduledResumeInstruction } from '../card/resume-marker';
-import { agentCronInstruction, cronRequestsIn, type CronNote } from '../card/cron-marker';
-import { AGENT_CRON_LIMITS, agentCronListing, applyAgentCron } from './agent-cron';
+import { agentCronInstruction, cronRequestsIn, guestCronInstruction, type CronNote } from '../card/cron-marker';
+import {
+  AGENT_CRON_LIMITS,
+  agentCronListing,
+  applyAgentCron,
+  cronGuestOf,
+  type AgentCronGuest,
+} from './agent-cron';
 import { jobScopeId } from '../scheduler/runner';
 import { readAgentQuota, reportedFiveHourWindow } from '../agent/quota';
 import { planLongRunNotice, sendLongRunNotice } from './long-run-notice';
@@ -2179,6 +2185,7 @@ async function prepareBatchPrompt(
   const runGuard = restrictedChat ? restrictedChatGuard(guestGuard, restrictedChat) : guestGuard;
   // A guest run is told where it may look, so it does not guess its way into refusals.
   const guestAccess = runGuard && guestGuard ? guestAccessInstruction(runGuard) : undefined;
+  const cronGuest = ownerRun ? undefined : cronGuestOfBatch(controls, batch);
   const instructions = [
     ...(restrictedChat ? [restrictedChatInstruction(restrictedChat)] : []),
     ...(guestAccess ? [guestAccess] : []),
@@ -2200,10 +2207,12 @@ async function prepareBatchPrompt(
     ...(getMessageReplyMode(controls.cfg) === 'final-card' ? [FINAL_CARD_TITLE_INSTRUCTION] : []),
     // 按约定暂停: the owner's tasks may be paused on purpose and picked up later (bot/scheduled-resume).
     ...(ownerRun && deps.autoResumer ? [scheduledResumeInstruction(scheduledPending(deps.autoResumer, scope))] : []),
-    // 定时任务: the agent manages the owner's jobs with markers, and is shown them (bot/agent-cron).
+    // 定时任务: the agent manages jobs with markers, and is shown them (bot/agent-cron) —
+    // the owner's anywhere, anyone else's own in this chat.
     ...(ownerRun && controls.scheduler
       ? [ownerCronInstruction(controls, chatId, firstMsg.chatType === 'p2p')]
       : []),
+    ...(cronGuest && controls.scheduler ? [guestCronInstructionFor(controls, chatId, cronGuest.id)] : []),
     ...(editedIds.length > 0 ? [editInstruction(editedIds)] : []),
     ...(waitingOrigins.length > 0
       ? [backgroundTasksInstruction(waitingOrigins, executor.backgroundTasks(scope))]
@@ -2671,10 +2680,12 @@ async function submitBatchRun(
   const cronFor = (raw: RunState): CronNote[] | undefined => {
     const requests = cronRequestsIn(raw);
     if (requests.length === 0) return undefined;
+    const guest = ownerRun ? undefined : cronGuestOfBatch(controls, batch);
     const outcome = applyAgentCron({
       requests,
       ownerRun,
-      ownerId: lastMsg.senderId,
+      ownerId: ownerRun ? lastMsg.senderId : (controls.botOwnerId ?? ''),
+      ...(guest ? { guest } : {}),
       host: controls.scheduler,
       here: {
         chatId,
@@ -3811,13 +3822,37 @@ function withoutLedgerLines(state: RunState): RunState {
   return changed ? { ...state, blocks, finalText } : state;
 }
 
-/** The agent cron instruction for an owner run, with the jobs it may tell the owner about. */
+/** The agent cron instruction for an owner run, with the jobs it may tell the owner about and who made them. */
 function ownerCronInstruction(controls: Controls, chatId: string, ownerPrivate: boolean): string {
   const listing = agentCronListing({
     jobs: controls.scheduler?.jobs.list() ?? [],
     hereChatId: chatId,
     ownerPrivate,
     knownChats: controls.knownChats ?? [],
+    ...(controls.botOwnerId ? { ownerId: controls.botOwnerId } : {}),
   });
   return agentCronInstruction({ ...listing, limits: AGENT_CRON_LIMITS });
+}
+
+/** The agent cron instruction for someone else's run: their own jobs in this chat. */
+function guestCronInstructionFor(controls: Controls, chatId: string, guestId: string): string {
+  const listing = agentCronListing({
+    jobs: (controls.scheduler?.jobs.list() ?? []).filter((j) => j.creatorId === guestId),
+    hereChatId: chatId,
+    ownerPrivate: false,
+    knownChats: controls.knownChats ?? [],
+  });
+  return guestCronInstruction({ jobs: listing.jobs, limits: AGENT_CRON_LIMITS.guest });
+}
+
+/** Whom a guest run's `[[CRON_…]]` jobs are made for (bot/agent-cron). */
+function cronGuestOfBatch(controls: Controls, batch: readonly NormalizedMessage[]): AgentCronGuest | undefined {
+  return cronGuestOf(
+    batch.map((m) => ({
+      senderId: m.senderId,
+      ...(m.senderName ? { senderName: m.senderName } : {}),
+      bot: senderTypeOf(m) === 'bot',
+    })),
+    (id) => isCreator(controls, id),
+  );
 }

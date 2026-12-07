@@ -149,7 +149,7 @@ export interface AgentRunOptions {
   compactWindowTokens?: number;
   /**
    * File describing who started the current turn and from which chat
-   * (bot/run-context.ts), exported to the agent as `LARK_CHANNEL_RUN_CONTEXT`.
+   * (policy/run-context.ts), exported to the agent as `LARK_CHANNEL_RUN_CONTEXT`.
    * Stable per scope; the bridge rewrites its content every batch.
    */
   runContextFile?: string;

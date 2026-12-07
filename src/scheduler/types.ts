@@ -26,6 +26,8 @@ export interface ScheduledJob {
    * person's access also disarms the jobs they left behind.
    */
   creatorId: string;
+  /** The creator's display name when it was known (jobs the agent made for a guest), for the owner's listing. */
+  creatorName?: string;
   /** Working directory at creation time; falls back to the profile default. */
   cwd?: string;
   /**
@@ -41,7 +43,7 @@ export interface ScheduledJob {
   lastRun?: JobRunRecord;
   /** Consecutive failures, reset by any successful run. Drives auto-disable. */
   failureStreak?: number;
-  /** `agent`: made by the agent's `[[CRON_ADD]]` in an owner run (bot/agent-cron), counted against its cap. */
+  /** `agent`: made by the agent's `[[CRON_ADD]]` (bot/agent-cron), for the owner or a guest; counted against the caps there. */
   origin?: 'agent';
 }
 

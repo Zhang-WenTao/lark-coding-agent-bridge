@@ -295,3 +295,115 @@ describe('scheduled runs and knowledge', () => {
     expect(prompt).not.toContain('bridge_knowledge');
   });
 });
+
+describe('scheduled runs someone else made', () => {
+  const GUEST = 'ou_guest';
+
+  async function readRunContext(): Promise<Record<string, unknown>> {
+    const { readFile } = await import('node:fs/promises');
+    const file = mocks.startRunFlow.mock.calls[0]?.[0]?.runContextFile as string;
+    expect(file).toBeTruthy();
+    return JSON.parse(await readFile(file, 'utf8')) as Record<string, unknown>;
+  }
+
+  function depsWithAccess(access: Record<string, unknown>) {
+    const deps = makeDeps();
+    const controls = (deps as { controls: { profileConfig: typeof profileConfig } }).controls;
+    controls.profileConfig = { ...profileConfig, access: { ...profileConfig.access, ...access } } as typeof profileConfig;
+    return deps;
+  }
+
+  it('runs the owner’s job unfenced, and says so to the owner-only scripts', async () => {
+    mocks.startRunFlow.mockResolvedValue(flowEmitting(answer));
+    await runScheduledJob(makeDeps(), job());
+
+    const args = mocks.startRunFlow.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(args.guard).toBeUndefined();
+    expect(await readRunContext()).toMatchObject({
+      scope: 'cron:abc123',
+      chatId: 'oc_chat',
+      mode: 'group',
+      ownerRun: true,
+      publicDm: false,
+      source: 'cron',
+      jobId: 'abc123',
+      messageIds: [],
+      senders: [{ openId: OWNER, type: 'user' }],
+    });
+  });
+
+  it('fences a guest’s job the way their own message in that group would be', async () => {
+    mocks.startRunFlow.mockResolvedValue(flowEmitting(answer));
+    const deps = depsWithAccess({ allowedChats: ['oc_chat'], guestDeniedTools: ['mcp__jira'] });
+
+    const record = await runScheduledJob(deps, job({ creatorId: GUEST, creatorName: '小王' }));
+
+    expect(record.ok).toBe(true);
+    const args = mocks.startRunFlow.mock.calls[0]?.[0] as { guard?: { deniedTools: string[] }; cwd?: string };
+    expect(args.guard?.deniedTools).toContain('mcp__jira');
+    expect(args.cwd).toBeUndefined();
+    expect(await readRunContext()).toMatchObject({
+      mode: 'group',
+      ownerRun: false,
+      source: 'cron',
+      jobId: 'abc123',
+      senders: [{ openId: GUEST, name: '小王', type: 'user' }],
+    });
+  });
+
+  it('lifts what the guest was granted, and nothing for anyone else', async () => {
+    mocks.startRunFlow.mockResolvedValue(flowEmitting(answer));
+    const access = {
+      allowedChats: ['oc_chat'],
+      guestDeniedTools: ['mcp__jira'],
+      guestToolGrants: { [GUEST]: ['mcp__jira'] },
+    };
+    await runScheduledJob(depsWithAccess(access), job({ creatorId: GUEST }));
+    await runScheduledJob(depsWithAccess(access), job({ creatorId: 'ou_other' }));
+
+    const guards = mocks.startRunFlow.mock.calls.map((c) => (c[0] as { guard: { deniedTools: string[] } }).guard);
+    expect(guards[0]?.deniedTools).not.toContain('mcp__jira');
+    expect(guards[1]?.deniedTools).toContain('mcp__jira');
+  });
+
+  it('keeps a guest’s job in a restricted chat to that chat’s limits and workspace', async () => {
+    mocks.startRunFlow.mockResolvedValue(flowEmitting(answer));
+    const { mkdtemp, stat } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const workspace = join(await mkdtemp(join(tmpdir(), 'lcb-cron-restricted-')), 'room');
+    const deps = depsWithAccess({
+      allowedChats: ['oc_chat'],
+      restrictedChats: { oc_chat: { deniedCommands: ['kubectl'], workspace, refusal: '这里做不了' } },
+    });
+
+    await runScheduledJob(deps, job({ creatorId: GUEST }));
+
+    const args = mocks.startRunFlow.mock.calls[0]?.[0] as { guard?: { rules: unknown[] }; cwd?: string; prompt: string };
+    expect(args.cwd).toBe(workspace);
+    expect((await stat(workspace)).isDirectory()).toBe(true);
+    expect(args.guard).toBeDefined();
+    expect(args.prompt).toContain('这里做不了');
+    expect(args.prompt).toContain('看一下昨天的日志');
+  });
+
+  it('fences a job in a public private chat by its creator, unless they are exempt', async () => {
+    mocks.startRunFlow.mockResolvedValue(flowEmitting(answer));
+    const { mkdtemp } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const root = await mkdtemp(join(tmpdir(), 'lcb-cron-publicdm-'));
+    const publicDm = { enabled: true, deniedCommands: ['kubectl'], workspace: root, exemptUsers: ['ou_vip'] };
+
+    await runScheduledJob(depsWithAccess({ publicDm }), job({ creatorId: GUEST, chatId: 'oc_dm', chatType: 'p2p' }));
+    const fenced = mocks.startRunFlow.mock.calls[0]?.[0] as { cwd?: string };
+    expect(fenced.cwd).toBe(join(root, 'oc_dm'));
+    expect(await readRunContext()).toMatchObject({ mode: 'p2p', ownerRun: false, publicDm: true });
+
+    mocks.startRunFlow.mockClear();
+    await runScheduledJob(depsWithAccess({ publicDm }), job({ creatorId: 'ou_vip', chatId: 'oc_dm2', chatType: 'p2p' }));
+    const exempt = mocks.startRunFlow.mock.calls[0]?.[0] as { cwd?: string; guard?: unknown };
+    expect(exempt.cwd).toBeUndefined();
+    expect(exempt.guard).toBeDefined();
+  });
+});

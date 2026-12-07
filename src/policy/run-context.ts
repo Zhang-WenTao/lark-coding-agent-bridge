@@ -22,6 +22,15 @@ export interface RunContext {
   publicDm: boolean;
   messageIds: string[];
   updatedAt: string;
+  /**
+   * `cron`: a scheduled job's run (scheduler/runner). `mode` stays the job
+   * chat's, so owner-only scripts treat it as a message there would be;
+   * `senders` is the job's creator, `ownerRun` whether that is the owner,
+   * and `messageIds` is empty.
+   */
+  source?: 'cron';
+  /** The scheduled job, when `source` is `cron`. */
+  jobId?: string;
   /** Set (shortly after the turn starts) when the sender came in through an outside entry such as Alice. */
   entry?: { source: string; visitedAt: string };
 }

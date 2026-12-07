@@ -3,6 +3,7 @@ import {
   AGENT_CRON_LIMITS,
   agentCronListing,
   applyAgentCron,
+  cronGuestOf,
   minIntervalMs,
   type AgentCronHost,
   type AgentCronInput,
@@ -139,10 +140,10 @@ describe('agent cron: adding', () => {
     expect(host.all()).toEqual([]);
   });
 
-  it('refuses everything in someone else’s run', () => {
+  it('refuses everything in someone else’s run with no guest to make the job for', () => {
     const host = fakeHost([job('a1')]);
     const out = run('[[CRON_ADD: @hourly | a | b]]\n[[CRON_REMOVE: a1]]', host, { ownerRun: false });
-    expect(out.notes.every((n) => n.kind === 'rejected' && n.reason.includes('主人'))).toBe(true);
+    expect(out.notes.every((n) => n.kind === 'rejected' && n.reason.includes('创建人'))).toBe(true);
     expect(host.all().map((j) => j.id)).toEqual(['a1']);
     expect(out.audit.every((a) => !a.ok)).toBe(true);
   });
@@ -218,7 +219,7 @@ describe('agent cron: managing existing jobs', () => {
     expect(host.runs).toEqual(['d4']);
   });
 
-  it('reaches another group only with chat=, and never someone else’s job', () => {
+  it('reaches another group only with chat=, and the owner may act on anyone’s job there', () => {
     const host = fakeHost([
       job('g1', { chatId: 'oc_grp', chatType: 'group', name: '巡检' }),
       job('g2', { chatId: 'oc_grp', chatType: 'group', creatorId: 'ou_admin' }),
@@ -226,13 +227,128 @@ describe('agent cron: managing existing jobs', () => {
     const out = run('[[CRON_REMOVE: g1]]\n[[CRON_REMOVE: 巡检 | chat=电池异常群]]\n[[CRON_PAUSE: g2 | chat=oc_grp]]', host);
     expect(out.notes[0]).toMatchObject({ kind: 'rejected', reason: expect.stringContaining('本会话里找不到') });
     expect(out.notes[1]).toMatchObject({ kind: 'done', action: 'remove' });
-    expect(out.notes[2]).toMatchObject({ kind: 'rejected', reason: expect.stringContaining('不是主人建的') });
-    expect(host.all().map((j) => j.id)).toEqual(['g2']);
+    expect(out.notes[2]).toMatchObject({ kind: 'done', action: 'pause' });
+    expect(host.all().map((j) => [j.id, j.enabled])).toEqual([['g2', false]]);
   });
 
   it('refuses when the bridge has no scheduler', () => {
     const out = run('[[CRON_RUN: a1]]', fakeHost(), { host: undefined });
     expect(out.notes[0]).toMatchObject({ kind: 'rejected', reason: expect.stringContaining('没有启用') });
+  });
+});
+
+describe('agent cron: someone else’s run', () => {
+  const GUEST = 'ou_guest';
+  const G = AGENT_CRON_LIMITS.guest;
+  const asGuest = (text: string, host: AgentCronHost, patch: Partial<AgentCronInput> = {}) =>
+    run(text, host, {
+      ownerRun: false,
+      guest: { id: GUEST, name: '小王' },
+      here: { chatId: 'oc_grp', chatType: 'group', anchorMessageId: 'om_g', cwd: '/guest' },
+      input: '小王：每天早上帮我汇总一下群里的问题',
+      ...patch,
+    });
+
+  it('makes the job for the guest, in this chat', () => {
+    const host = fakeHost();
+    const out = asGuest('[[CRON_ADD: 0 9 * * * | 问题汇总 | 汇总昨天群里的问题]]', host);
+    expect(out.notes[0]).toMatchObject({ kind: 'done', action: 'add' });
+    expect(host.all()[0]).toMatchObject({
+      chatId: 'oc_grp',
+      chatType: 'group',
+      anchorMessageId: 'om_g',
+      creatorId: GUEST,
+      creatorName: '小王',
+      cwd: '/guest',
+      origin: 'agent',
+    });
+    expect(out.audit[0]?.summary).toContain(GUEST);
+  });
+
+  it('refuses another chat, by id or name, even one the bot is in', () => {
+    const host = fakeHost();
+    const out = asGuest('[[CRON_ADD: @daily | a | x | chat=oc_dm]]\n[[CRON_ADD: @daily | b | x | chat=电池异常群]]', host, {
+      here: { chatId: 'oc_other', chatType: 'group' },
+    });
+    expect(out.notes.every((n) => n.kind === 'rejected' && n.reason.includes('当前会话'))).toBe(true);
+    expect(host.all()).toEqual([]);
+  });
+
+  it('holds the guest limits: per turn, an hour apart, a one-shot within the horizon', () => {
+    const many = Array.from({ length: G.perTurn + 1 }, (_, i) => `[[CRON_ADD: @daily | j${i} | x]]`).join('\n');
+    const perTurn = asGuest(many, fakeHost());
+    expect(perTurn.notes.filter((n) => n.kind === 'done')).toHaveLength(G.perTurn);
+    expect(perTurn.notes.at(-1)).toMatchObject({ kind: 'rejected', reason: expect.stringContaining(`一轮最多 ${G.perTurn}`) });
+
+    const timing = asGuest(
+      ['[[CRON_ADD: */30 * * * * | fast | x]]', '[[CRON_ADD: 0 * * * * | hourly | x]]', '[[CRON_ADD: at 2027-03-01 09:00 | far | x]]'].join(
+        '\n',
+      ),
+      fakeHost(),
+    );
+    expect(timing.notes.map((n) => n.kind)).toEqual(['rejected', 'done', 'rejected']);
+    expect(timing.notes[0]).toMatchObject({ reason: expect.stringContaining('1 小时') });
+    expect(timing.notes[2]).toMatchObject({ reason: expect.stringContaining('30 天') });
+  });
+
+  it('caps enabled jobs per guest and for all guests together; paused and the owner’s do not count', () => {
+    const mine = (n: number, enabled = true) =>
+      Array.from({ length: n }, (_, i) => job(`m${enabled ? 'e' : 'p'}${i}`, { chatId: 'oc_grp', creatorId: GUEST, enabled }));
+    const full = asGuest('[[CRON_ADD: @daily | one more | x]]', fakeHost(mine(G.perPerson)));
+    expect(full.notes[0]).toMatchObject({ kind: 'rejected', reason: expect.stringContaining(`${G.perPerson} 条`) });
+    const roomy = asGuest('[[CRON_ADD: @daily | one more | x]]', fakeHost([...mine(G.perPerson - 1), ...mine(2, false)]));
+    expect(roomy.notes[0]).toMatchObject({ kind: 'done' });
+
+    const others = Array.from({ length: G.maxGuestJobs }, (_, i) => job(`o${i}`, { creatorId: `ou_g${i % 7}` }));
+    const crowded = asGuest('[[CRON_ADD: @daily | one more | x]]', fakeHost(others));
+    expect(crowded.notes[0]).toMatchObject({ kind: 'rejected', reason: expect.stringContaining(`${G.maxGuestJobs} 条`) });
+    const ownerHeavy = Array.from({ length: G.maxGuestJobs + 5 }, (_, i) => job(`w${i}`));
+    expect(asGuest('[[CRON_ADD: @daily | one more | x]]', fakeHost(ownerHeavy)).notes[0]).toMatchObject({ kind: 'done' });
+  });
+
+  it('acts only on the guest’s own jobs; the owner acts on theirs', () => {
+    const host = fakeHost([
+      job('own', { chatId: 'oc_grp', creatorId: GUEST, name: '我的' }),
+      job('boss', { chatId: 'oc_grp', name: '主人的' }),
+      job('peer', { chatId: 'oc_grp', creatorId: 'ou_peer', name: '别人的' }),
+    ]);
+    const out = asGuest('[[CRON_PAUSE: 我的]]\n[[CRON_REMOVE: boss]]\n[[CRON_RUN: 别人的]]', host);
+    expect(out.notes.map((n) => n.kind)).toEqual(['done', 'rejected', 'rejected']);
+    expect(out.notes[1]).toMatchObject({ reason: expect.stringContaining('不是你建的') });
+    expect(host.runs).toEqual([]);
+    expect(host.jobs.get('own')).toMatchObject({ enabled: false });
+
+    const owner = run('[[CRON_REMOVE: own | chat=oc_grp]]', host);
+    expect(owner.notes[0]).toMatchObject({ kind: 'done', action: 'remove' });
+    expect(host.jobs.get('own')).toBeUndefined();
+  });
+
+  it('will not resume a paused job past the guest caps', () => {
+    const jobs = [
+      ...Array.from({ length: G.perPerson }, (_, i) => job(`e${i}`, { chatId: 'oc_grp', creatorId: GUEST })),
+      job('paused', { chatId: 'oc_grp', creatorId: GUEST, enabled: false }),
+    ];
+    const host = fakeHost(jobs);
+    expect(asGuest('[[CRON_RESUME: paused]]', host).notes[0]).toMatchObject({ kind: 'rejected' });
+    expect(host.jobs.get('paused')).toMatchObject({ enabled: false });
+    expect(asGuest('[[CRON_RESUME: e0]]', host).notes[0]).toMatchObject({ kind: 'done' });
+  });
+
+  it('picks whom a guest run’s jobs are for: the last non-owner sender, never with a bot in the batch', () => {
+    const isOwner = (id: string) => id === OWNER;
+    expect(
+      cronGuestOf(
+        [
+          { senderId: 'ou_a', senderName: 'A', bot: false },
+          { senderId: OWNER, bot: false },
+          { senderId: 'ou_b', senderName: 'B', bot: false },
+          { senderId: OWNER, bot: false },
+        ],
+        isOwner,
+      ),
+    ).toEqual({ id: 'ou_b', name: 'B' });
+    expect(cronGuestOf([{ senderId: OWNER, bot: false }], isOwner)).toBeUndefined();
+    expect(cronGuestOf([{ senderId: 'ou_a', bot: false }, { senderId: 'ou_bot', bot: true }], isOwner)).toBeUndefined();
   });
 });
 
@@ -260,5 +376,12 @@ describe('agent cron: helpers', () => {
     const group = agentCronListing({ jobs, hereChatId: 'oc_grp', ownerPrivate: false, knownChats: known });
     expect(group.jobs.map((j) => j.id)).toEqual(['g1']);
     expect(group.others).toBe(2);
+    expect(dm.jobs[0]?.creator).toBeUndefined();
+  });
+
+  it('says who made each job when given the owner', () => {
+    const jobs = [job('a1'), job('b2', { creatorId: 'ou_x', creatorName: '小王' }), job('c3', { creatorId: 'ou_y' })];
+    const listing = agentCronListing({ jobs, hereChatId: HERE, ownerPrivate: true, knownChats: [], ownerId: OWNER });
+    expect(listing.jobs.map((j) => j.creator)).toEqual(['主人', '小王（ou_x）', 'ou_y']);
   });
 });

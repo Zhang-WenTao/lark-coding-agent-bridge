@@ -14,25 +14,29 @@ import { nextCronTimeFor } from '../scheduler/cron';
 import type { ScheduledJob } from '../scheduler/types';
 
 /**
- * The agent managing scheduled jobs for the owner (`[[CRON_…]]` lines, see
- * card/cron-marker): what `/cron` does, without the owner sending it.
+ * The agent managing scheduled jobs (`[[CRON_…]]` lines, see
+ * card/cron-marker): what `/cron` does, without anyone sending it. The owner
+ * has it everywhere; anyone else who may use the bot has it for their own
+ * jobs in the chat they are in (boss 2026-12-07).
  *
  * Gates, checked once when the run that wrote the markers finishes:
- * - the owner's runs only — anyone else's markers are refused (a guest could
- *   talk the agent into writing one);
- * - a marker line found verbatim in what the run was given (the owner's
- *   message, quotes, the chat context read back) is an echo of someone's
- *   text, not the agent's own request: refused;
- * - at most {@link AGENT_CRON_LIMITS}.perTurn markers a run, cron schedules
- *   no tighter than `minIntervalMinutes`, one-shots within `onceMaxDays`, at
- *   most `maxAgentJobs` enabled jobs the agent created;
- * - another chat (`chat=`) only among the groups the bot is in
- *   (`controls.knownChats`); removing, pausing, resuming and running only
- *   the owner's jobs, in this chat or the one named.
+ * - a marker line found verbatim in what the run was given (a message,
+ *   quotes, the chat context read back) is an echo of someone's text, not
+ *   the agent's own request: refused;
+ * - the owner's runs: at most {@link AGENT_CRON_LIMITS}.perTurn markers,
+ *   cron schedules no tighter than `minIntervalMinutes`, one-shots within
+ *   `onceMaxDays`, at most `maxAgentJobs` enabled jobs the agent made for the
+ *   owner; another chat (`chat=`) only among the groups the bot is in
+ *   (`controls.knownChats`); any job there or here, whoever made it;
+ * - anyone else's runs ({@link AGENT_CRON_LIMITS}.guest): the job is theirs
+ *   (`creatorId` is the guest the run answers, never the owner), in this chat
+ *   only, and only their own jobs can be removed, paused, resumed or run;
+ *   tighter limits, per person and for all guests together. A run with a bot
+ *   in it, or no guest to make the job for, gets nothing.
  *
- * The job is the same as one the owner made with `/cron`: `creatorId` is the
- * owner, and the runner re-checks that access on every fire, so a job the
- * agent made never runs with more than the owner's own `/cron` job would.
+ * The runner re-checks the creator's access on every fire and fences a
+ * guest's job as their own messages would be (scheduler/runner), so a job
+ * never runs with more than its creator could do by asking.
  */
 
 export const AGENT_CRON_LIMITS = {
@@ -40,6 +44,15 @@ export const AGENT_CRON_LIMITS = {
   minIntervalMinutes: 15,
   onceMaxDays: 30,
   maxAgentJobs: 30,
+  guest: {
+    perTurn: 3,
+    minIntervalMinutes: 60,
+    onceMaxDays: 30,
+    /** Enabled jobs one guest may have. */
+    perPerson: 5,
+    /** Enabled jobs all guests together may have. */
+    maxGuestJobs: 20,
+  },
 } as const;
 
 /** What of the scheduler this needs; `Scheduler` is one. */
@@ -64,11 +77,19 @@ export interface AgentCronHere {
   cwd?: string;
 }
 
+/** Who a guest run's jobs are made for (see {@link cronGuestOf}). */
+export interface AgentCronGuest {
+  id: string;
+  name?: string;
+}
+
 export interface AgentCronInput {
   requests: readonly CronRequest[];
   ownerRun: boolean;
-  /** The owner, who the jobs are made for. */
+  /** The owner: whom the jobs of an owner run are made for, and whose jobs are not a guest's. */
   ownerId: string;
+  /** Someone else's run: whom its jobs are made for. Without one, a guest run changes nothing. */
+  guest?: AgentCronGuest;
   host: AgentCronHost | undefined;
   here: AgentCronHere;
   /** The groups the bot is in. */
@@ -119,12 +140,32 @@ export function applyAgentCron(input: AgentCronInput): AgentCronOutcome {
 
 type Applied = { note: CronNote; job: ScheduledJob; summary: string } | { reason: string };
 
+/**
+ * Who a run's jobs would be made for when the owner did not start it: the
+ * last sender who is neither the owner nor a bot. None when a bot is in the
+ * batch (bots must not schedule each other) or only the owner wrote.
+ */
+export function cronGuestOf(
+  batch: readonly { senderId: string; senderName?: string; bot: boolean }[],
+  isOwner: (senderId: string) => boolean,
+): AgentCronGuest | undefined {
+  if (batch.some((m) => m.bot)) return undefined;
+  const last = [...batch].reverse().find((m) => !isOwner(m.senderId));
+  if (!last) return undefined;
+  return { id: last.senderId, ...(last.senderName ? { name: last.senderName } : {}) };
+}
+
 function applyOne(input: AgentCronInput, request: CronRequest, index: number): Applied {
   const { host, now } = input;
-  if (!input.ownerRun) return { reason: '只有主人发起的对话能改定时任务' };
+  const guest = input.ownerRun ? undefined : input.guest;
+  if (!input.ownerRun && !guest) return { reason: '这一轮没有能记成任务创建人的人（有机器人的消息不能改定时任务）' };
   if (!host) return { reason: '当前 bridge 没有启用定时任务' };
-  if (index >= AGENT_CRON_LIMITS.perTurn) return { reason: `一轮最多 ${AGENT_CRON_LIMITS.perTurn} 条` };
+  const limits = guest ? AGENT_CRON_LIMITS.guest : AGENT_CRON_LIMITS;
+  if (index >= limits.perTurn) return { reason: `一轮最多 ${limits.perTurn} 条` };
   if (input.input.includes(request.line)) return { reason: '这条标记和这一轮收到的文字一模一样，当作照抄，没有执行' };
+  if (guest && request.chat && request.chat !== input.here.chatId) {
+    return { reason: '只能管当前会话里的任务，不能用 chat= 指定别的会话' };
+  }
 
   const target = resolveTarget(input, request.chat);
   if ('reason' in target) return target;
@@ -139,16 +180,20 @@ function applyOne(input: AgentCronInput, request: CronRequest, index: number): A
     if (!schedule.ok) return { reason: schedule.error };
     if (schedule.value.kind === 'cron') {
       const gap = minIntervalMs(schedule.value.expr, now);
-      if (gap !== undefined && gap < AGENT_CRON_LIMITS.minIntervalMinutes * 60_000) {
-        return { reason: `间隔太短（最短 ${AGENT_CRON_LIMITS.minIntervalMinutes} 分钟）` };
+      if (gap !== undefined && gap < limits.minIntervalMinutes * 60_000) {
+        return { reason: `间隔太短（最短 ${intervalLabel(limits.minIntervalMinutes)}）` };
       }
-    } else if (schedule.value.at - now > AGENT_CRON_LIMITS.onceMaxDays * 86_400_000) {
-      return { reason: `一次性任务只能排在 ${AGENT_CRON_LIMITS.onceMaxDays} 天内` };
+    } else if (schedule.value.at - now > limits.onceMaxDays * 86_400_000) {
+      return { reason: `一次性任务只能排在 ${limits.onceMaxDays} 天内` };
     }
     const jobs = host.jobs.list();
-    if (jobs.filter((j) => j.origin === 'agent' && j.enabled).length >= AGENT_CRON_LIMITS.maxAgentJobs) {
-      return { reason: `你建的任务启用中的已有 ${AGENT_CRON_LIMITS.maxAgentJobs} 条，先删掉或暂停一些` };
-    }
+    const full = guest
+      ? guestRoomFor(jobs, input.ownerId, guest.id)
+      : jobs.filter((j) => j.origin === 'agent' && j.enabled && j.creatorId === input.ownerId).length >=
+          AGENT_CRON_LIMITS.maxAgentJobs
+        ? `你建的任务启用中的已有 ${AGENT_CRON_LIMITS.maxAgentJobs} 条，先删掉或暂停一些`
+        : undefined;
+    if (full) return { reason: full };
     if (jobs.some((j) => j.chatId === target.chatId && j.name === name.value)) {
       return { reason: `同一个会话里已有叫「${name.value}」的任务（要改就先删再建）` };
     }
@@ -162,7 +207,8 @@ function applyOne(input: AgentCronInput, request: CronRequest, index: number): A
       chatType: target.here ? here.chatType : 'group',
       ...(target.here && here.threadId ? { threadId: here.threadId } : {}),
       ...(target.here && here.anchorMessageId ? { anchorMessageId: here.anchorMessageId } : {}),
-      creatorId: input.ownerId,
+      creatorId: guest ? guest.id : input.ownerId,
+      ...(guest?.name ? { creatorName: guest.name } : {}),
       // Another chat's job runs in that chat's own workspace, as `/cron add` sent there would.
       ...(target.here && here.cwd ? { cwd: here.cwd } : {}),
       enabled: true,
@@ -174,14 +220,14 @@ function applyOne(input: AgentCronInput, request: CronRequest, index: number): A
     return {
       job: armed,
       note: { kind: 'done', action: 'add', title: jobTitleMd(armed), detail: `${scheduleSummaryPlain(armed)}，${next}${where}` },
-      summary: `新建 ${armed.id}「${armed.name}」${scheduleSummaryPlain(armed)}`,
+      summary: `新建 ${armed.id}「${armed.name}」${scheduleSummaryPlain(armed)}${guest ? `，创建人 ${guest.id}` : ''}`,
     };
   }
 
   const found = findJob(host, target, request.target);
   if ('reason' in found) return found;
   const job = found.job;
-  if (job.creatorId !== input.ownerId) return { reason: `${jobTitleMd(job)} 不是主人建的，不能动` };
+  if (guest && job.creatorId !== guest.id) return { reason: `${jobTitleMd(job)} 不是你建的，不能动` };
   const title = jobTitleMd(job);
   switch (request.action) {
     case 'remove': {
@@ -207,6 +253,15 @@ function applyOne(input: AgentCronInput, request: CronRequest, index: number): A
       };
     }
     case 'resume': {
+      // A paused job does not count against the caps; turning it back on has to fit them.
+      if (guest && !job.enabled) {
+        const full = guestRoomFor(
+          host.jobs.list().filter((j) => j.id !== job.id),
+          input.ownerId,
+          guest.id,
+        );
+        if (full) return { reason: full };
+      }
       // Resuming also clears the failure streak, as `/cron resume` does.
       host.jobs.update(job.id, { enabled: true, failureStreak: 0 });
       const armed = host.armJob(job.id) ?? job;
@@ -223,6 +278,23 @@ function applyOne(input: AgentCronInput, request: CronRequest, index: number): A
       return { job, note: { kind: 'done', action: 'run', title }, summary: `试跑 ${job.id}「${job.name ?? ''}」` };
     }
   }
+}
+
+/** Why a guest may not have one more enabled job, or undefined when they may. */
+function guestRoomFor(jobs: readonly ScheduledJob[], ownerId: string, guestId: string): string | undefined {
+  const { perPerson, maxGuestJobs } = AGENT_CRON_LIMITS.guest;
+  const enabled = jobs.filter((j) => j.enabled);
+  if (enabled.filter((j) => j.creatorId === guestId).length >= perPerson) {
+    return `你建的定时任务启用中的已有 ${perPerson} 条，先删掉或暂停一些`;
+  }
+  if (enabled.filter((j) => j.creatorId !== ownerId).length >= maxGuestJobs) {
+    return `大家建的定时任务启用中的已有 ${maxGuestJobs} 条，到上限了，请找主人`;
+  }
+  return undefined;
+}
+
+function intervalLabel(minutes: number): string {
+  return minutes % 60 === 0 ? `${minutes / 60} 小时` : `${minutes} 分钟`;
 }
 
 function resolveTarget(input: AgentCronInput, chat: string | undefined): Target | { reason: string } {
@@ -267,14 +339,16 @@ export function minIntervalMs(expr: string, now: number): number | undefined {
 }
 
 /**
- * The jobs shown to the agent in the owner's runs. The owner's private chat
- * sees every job; elsewhere only this chat's, the rest counted.
+ * The jobs shown to the agent. The owner's private chat sees every job;
+ * elsewhere only this chat's, the rest counted. With `ownerId`, each says who
+ * made it (the owner, or the guest by name when known).
  */
 export function agentCronListing(input: {
   jobs: readonly ScheduledJob[];
   hereChatId: string;
   ownerPrivate: boolean;
   knownChats: readonly { id: string; name: string }[];
+  ownerId?: string;
   max?: number;
 }): { jobs: CronListing[]; others: number } {
   const names = new Map(input.knownChats.map((c) => [c.id, c.name]));
@@ -292,6 +366,14 @@ export function agentCronListing(input: {
               ? `私聊 chat=${job.chatId}`
               : `群 chat=${job.chatId}`;
       const last = lastRunLine(job);
+      const creator =
+        input.ownerId === undefined
+          ? undefined
+          : job.creatorId === input.ownerId
+            ? '主人'
+            : job.creatorName
+              ? `${job.creatorName}（${job.creatorId}）`
+              : job.creatorId;
       return {
         id: job.id,
         ...(job.name ? { name: job.name } : {}),
@@ -299,6 +381,7 @@ export function agentCronListing(input: {
         status: jobStatusLine(job),
         ...(last ? { lastRun: truncate(last, 80) } : {}),
         where,
+        ...(creator ? { creator } : {}),
         prompt: truncate(job.prompt, 100),
       };
     }),
