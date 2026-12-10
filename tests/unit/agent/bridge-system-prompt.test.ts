@@ -27,6 +27,12 @@ describe('bridge system prompt bot collaboration rules', () => {
     expect(BRIDGE_SYSTEM_PROMPT).toContain('access.guestReadOnlyRoots');
   });
 
+  it('scopes the owner-only rule to the bridge and user-level agent settings', () => {
+    expect(BRIDGE_SYSTEM_PROMPT).toContain('你自己在用户目录下的设置');
+    expect(BRIDGE_SYSTEM_PROMPT).toContain('按工作目录说明文件的约定办');
+    expect(BRIDGE_SYSTEM_PROMPT).toContain('改说明文件本身仍只接受主人');
+  });
+
   it('states that bots only receive messages via a real structured mention', () => {
     expect(BRIDGE_SYSTEM_PROMPT).toContain('只有被真实 @');
     expect(BRIDGE_SYSTEM_PROMPT).toContain('收不到');

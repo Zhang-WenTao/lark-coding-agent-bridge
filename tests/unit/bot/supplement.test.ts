@@ -94,6 +94,12 @@ describe('otherSupplementInstruction', () => {
     expect(text).toContain('不能借用当前任务的权限');
     expect(otherSupplementInstruction()).toContain('另一位成员');
   });
+
+  it('leaves workspace files to the workspace instructions', () => {
+    const text = otherSupplementInstruction('李爽');
+    expect(text).toContain('用户目录下的配置、记忆、技能');
+    expect(text).toContain('工作目录里的按工作目录说明文件的约定');
+  });
 });
 
 describe('supplementPreview', () => {
