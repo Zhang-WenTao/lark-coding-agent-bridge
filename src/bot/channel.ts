@@ -235,7 +235,13 @@ import { mediaPlaceholders } from './media-placeholders';
 import { OWNER_BRIEF_INSTRUCTION, planOwnerNotice, stripBriefMarker } from '../card/owner-notify';
 import { FINAL_CARD_TITLE_INSTRUCTION } from '../card/title-marker';
 import { resumeRequestIn, scheduledResumeInstruction } from '../card/resume-marker';
-import { agentCronInstruction, cronRequestsIn, guestCronInstruction, type CronNote } from '../card/cron-marker';
+import {
+  agentCronInstruction,
+  BOT_CRON_INSTRUCTION,
+  cronRequestsIn,
+  guestCronInstruction,
+  type CronNote,
+} from '../card/cron-marker';
 import {
   AGENT_CRON_LIMITS,
   agentCronListing,
@@ -2213,6 +2219,7 @@ async function prepareBatchPrompt(
       ? [ownerCronInstruction(controls, chatId, firstMsg.chatType === 'p2p')]
       : []),
     ...(cronGuest && controls.scheduler ? [guestCronInstructionFor(controls, chatId, cronGuest.id)] : []),
+    ...(!ownerRun && !cronGuest && controls.scheduler ? [BOT_CRON_INSTRUCTION] : []),
     ...(editedIds.length > 0 ? [editInstruction(editedIds)] : []),
     ...(waitingOrigins.length > 0
       ? [backgroundTasksInstruction(waitingOrigins, executor.backgroundTasks(scope))]

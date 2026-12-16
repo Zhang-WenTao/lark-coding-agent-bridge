@@ -61,6 +61,37 @@ describe('[[CRON_…]] grammar', () => {
     expect(stripCronMarkers(text)).toBe(text);
   });
 
+  it('takes single brackets in the body, so a quoted tag does not lose the job', () => {
+    const line = '[[CRON_ADD: at 2026-12-16 22:35 | [B-06] 日报检查 | 发 [BRIDGE/1] B-06 RES，列表 a[0] 也算 | session=continue]]';
+    expect(cronRequestsOf(`已接手。\n\n${line}`)).toEqual([
+      {
+        action: 'add',
+        line,
+        target: 'at 2026-12-16 22:35',
+        name: '[B-06] 日报检查',
+        prompt: '发 [BRIDGE/1] B-06 RES，列表 a[0] 也算',
+        session: 'continue',
+      },
+    ]);
+    expect(stripCronMarkers(`已接手。\n\n${line}`)).toBe('已接手。');
+  });
+
+  it('reports a line meant as a marker that cannot be read, and strips it', () => {
+    const nested = '[[CRON_ADD: @daily | 日报 | 最后只回 [[NO_REPLY]] 就行]]';
+    const two = '[[CRON_RUN: a1]] [[CRON_RUN: b2]]';
+    const cut = '[[CRON_ADD: @daily | 日报 | 第一步';
+    for (const [line, action] of [[nested, 'add'], [two, 'run'], [cut, 'add']] as const) {
+      expect(cronRequestsOf(`好的\n${line}`)).toEqual([{ action, line, target: '', malformed: true }]);
+      expect(stripCronMarkers(`好的\n${line}`)).toBe('好的');
+    }
+  });
+
+  it('leaves prose that starts with a marker, and fenced broken ones, alone', () => {
+    const text = '[[CRON_RUN: a1]] 这种写法是立刻试跑。\n[[CRON_ADD]] 是建任务。\n```\n[[CRON_ADD: @daily | x | [[y]] ]]\n```';
+    expect(cronRequestsOf(text)).toEqual([]);
+    expect(stripCronMarkers(text)).toBe(text);
+  });
+
   it('collects markers from every text block of the run, not bridge notes', () => {
     const state = done([
       { kind: 'text', content: '先看一下。\n[[CRON_RUN: a1]]', streaming: false },

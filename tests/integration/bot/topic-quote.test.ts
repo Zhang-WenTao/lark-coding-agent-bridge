@@ -71,6 +71,30 @@ afterEach(async () => {
   await Promise.all(cleanups.splice(0).map((cleanup) => cleanup()));
 });
 
+describe('scheduled-job notes for the agent', () => {
+  it('says jobs cannot be made in a run a bot started, and gives a person the marker syntax', async () => {
+    const h = await createHarness();
+    await startTestBridge(h);
+    Object.assign(h.controls, { scheduler: { jobs: { list: () => [] } } });
+    const ask = (messageId: string, threadId: string, senderType: 'user' | 'app') =>
+      h.channel.handlers.message?.(
+        message({ messageId, rootId: messageId, parentId: messageId, threadId, content: '@Bridge 晚上十点半看一下', senderType }),
+      );
+
+    await ask('om_from_bot', 'omt_bot', 'app');
+    await waitFor(() => h.agent.runOptions.length === 1);
+    const fromBot = h.agent.runOptions[0]?.prompt ?? '';
+    expect(fromBot).toContain('这一轮里有机器人发的消息，不能建、删、暂停、恢复或试跑定时任务');
+    expect(fromBot).not.toContain('[[CRON_ADD:');
+
+    await ask('om_from_user', 'omt_user', 'user');
+    await waitFor(() => h.agent.runOptions.length === 2);
+    const fromUser = h.agent.runOptions[1]?.prompt ?? '';
+    expect(fromUser).toContain('[[CRON_ADD:');
+    expect(fromUser).not.toContain('这一轮里有机器人发的消息');
+  });
+});
+
 describe('topic message quote handling', () => {
   it('does not quote the topic root when a user directly mentions the bot inside the topic', async () => {
     const h = await createHarness();

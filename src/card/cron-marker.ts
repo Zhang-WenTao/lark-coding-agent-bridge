@@ -15,7 +15,10 @@ import type { RunState } from './run-state';
  * parts of their own. The others take a job id or name, and `chat=` when the
  * job lives in another chat. A marker counts only as a line of its own,
  * outside fenced code, as the resume markers do; the bridge strips the lines
- * in every reply mode and notes under the answer what became of each.
+ * in every reply mode and notes under the answer what became of each. A line
+ * that starts as a marker but cannot be read as one (a `]]` inside, or cut off
+ * by a line break) is a `malformed` request: refused with a note, never
+ * silently left undone.
  */
 
 export type CronAction = 'add' | 'remove' | 'pause' | 'resume' | 'run';
@@ -33,6 +36,8 @@ export interface CronRequest {
   session?: 'fresh' | 'continue';
   /** `chat=`: another chat's id or exact group name. */
   chat?: string;
+  /** The line starts as a marker but is not a readable one; nothing else is filled in. */
+  malformed?: true;
 }
 
 /** What became of one marker, shown under the answer. */
@@ -40,8 +45,10 @@ export type CronNote =
   | { kind: 'done'; action: CronAction; title: string; detail?: string }
   | { kind: 'rejected'; action: CronAction; reason: string };
 
+/** Single brackets may appear in the body (`[BRIDGE/1]`); `]]` may not, so two markers on one line never read as one. */
 const MARKER_LINE =
-  /^[ \t]*\[\[CRON_(ADD|REMOVE|PAUSE|RESUME|RUN)(?:[ \t]*[:：][ \t]*([^\]\n]*?))?[ \t]*\]\][ \t]*\r?$/;
+  /^[ \t]*\[\[CRON_(ADD|REMOVE|PAUSE|RESUME|RUN)(?:[ \t]*[:：][ \t]*((?:(?!\]\])[^\n])*?))?[ \t]*\]\][ \t]*\r?$/;
+const MARKER_START = /^[ \t]*\[\[CRON_(ADD|REMOVE|PAUSE|RESUME|RUN)[ \t]*[:：]/;
 const FENCE = /^[ \t]*(?:```|~~~)/;
 const PREFIX = '[[CRON_';
 const OPTION = /^(chat|session)[ \t]*[=＝][ \t]*(.+)$/i;
@@ -56,10 +63,28 @@ export function cronRequestsOf(text: string | undefined): CronRequest[] {
       fenced = !fenced;
       continue;
     }
-    const m = fenced ? null : MARKER_LINE.exec(line);
-    if (m) found.push(toRequest(m[1]!.toLowerCase() as CronAction, m[2] ?? '', line.trim()));
+    if (fenced) continue;
+    const m = MARKER_LINE.exec(line);
+    if (m) {
+      found.push(toRequest(m[1]!.toLowerCase() as CronAction, m[2] ?? '', line.trim()));
+      continue;
+    }
+    const broken = malformedAction(line);
+    if (broken) found.push({ action: broken, line: line.trim(), target: '', malformed: true });
   }
   return found;
+}
+
+/**
+ * The action of a line meant as a marker that {@link MARKER_LINE} cannot read:
+ * it starts as one and either ends with `]]` or never closes. One that closes
+ * and goes on (`[[CRON_RUN: a1]] 不算`) is prose about markers.
+ */
+function malformedAction(line: string): CronAction | undefined {
+  const m = MARKER_START.exec(line);
+  if (!m || MARKER_LINE.test(line)) return undefined;
+  const text = line.trimEnd();
+  return text.endsWith(']]') || !text.includes(']]') ? (m[1]!.toLowerCase() as CronAction) : undefined;
 }
 
 /** The markers in a run's text: everything the agent wrote, notes before its last tool call included. */
@@ -107,7 +132,11 @@ export function stripCronMarkers(text: string, streaming = false): string {
       kept.push(line);
       return;
     }
-    const marker = !fenced && (MARKER_LINE.test(line) || (streaming && i === lines.length - 1 && isPartialMarker(line)));
+    const marker =
+      !fenced &&
+      (MARKER_LINE.test(line) ||
+        malformedAction(line) !== undefined ||
+        (streaming && i === lines.length - 1 && isPartialMarker(line)));
     if (marker) changed = true;
     else kept.push(line);
   });
@@ -167,7 +196,15 @@ function listingLines(jobs: readonly CronListing[]): string {
 
 const MARKER_SYNTAX =
   '- `[[CRON_ADD: 时间 | 名称 | 要做的事]]`：时间写法同 `/cron add`（`0 9 * * 1-5`、`@daily`、`0 */2 * * *`、`in 2h`、`at 2026-12-05 09:30`）；' +
-  '名称必填，说清这条任务是做什么的；「要做的事」是到点时发给你的完整指令，要能独立执行，不能含 `]`。';
+  '名称必填，说清这条任务是做什么的；「要做的事」是到点时发给你的完整指令，要能独立执行，写在同一行里，不能换行，也不能含 `]]`。';
+
+/**
+ * Run instruction for a run with a bot's message in it: no one it could make
+ * jobs for (bot/agent-cron `cronGuestOf`), so say so before the agent promises one.
+ */
+export const BOT_CRON_INSTRUCTION =
+  '这一轮里有机器人发的消息，不能建、删、暂停、恢复或试跑定时任务，写了 `[[CRON_…]]` 标记也会被拒。' +
+  '不要答应到点自己来做；要到点再做的事，在回复里说清楚要做什么，请对方到点再来找你，或等有人发起的那一轮再建。';
 
 /**
  * Run instruction for the owner's runs: how to manage scheduled jobs with the

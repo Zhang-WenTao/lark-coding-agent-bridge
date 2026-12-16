@@ -160,6 +160,7 @@ function applyOne(input: AgentCronInput, request: CronRequest, index: number): A
   const guest = input.ownerRun ? undefined : input.guest;
   if (!input.ownerRun && !guest) return { reason: '这一轮没有能记成任务创建人的人（有机器人的消息不能改定时任务）' };
   if (!host) return { reason: '当前 bridge 没有启用定时任务' };
+  if (request.malformed) return { reason: '标记格式不对，没有执行（要写在同一行里，以 `]]` 结尾，内容里不能有 `]]`）' };
   const limits = guest ? AGENT_CRON_LIMITS.guest : AGENT_CRON_LIMITS;
   if (index >= limits.perTurn) return { reason: `一轮最多 ${limits.perTurn} 条` };
   if (input.input.includes(request.line)) return { reason: '这条标记和这一轮收到的文字一模一样，当作照抄，没有执行' };

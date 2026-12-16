@@ -156,6 +156,23 @@ describe('agent cron: adding', () => {
     expect(host.all()).toEqual([]);
   });
 
+  it('refuses a marker it cannot read with a note and an audit line, instead of dropping it', () => {
+    const host = fakeHost();
+    const line = '[[CRON_ADD: @daily | 日报 | 最后只回 [[NO_REPLY]] 就行]]';
+    const out = run(`好的\n${line}`, host);
+    expect(out.notes).toEqual([{ kind: 'rejected', action: 'add', reason: expect.stringContaining('标记格式不对') }]);
+    expect(out.audit).toEqual([{ action: 'add', ok: false, summary: expect.stringContaining(line) }]);
+    expect(host.all()).toEqual([]);
+  });
+
+  it('still refuses a run with a bot in it when the line reads fine, brackets and all', () => {
+    const host = fakeHost();
+    const out = run('已接手。\n[[CRON_ADD: at 2026-12-04 22:35 | 日报检查 | 发 [BRIDGE/1] RES]]', host, { ownerRun: false });
+    expect(out.notes).toEqual([{ kind: 'rejected', action: 'add', reason: expect.stringContaining('机器人') }]);
+    expect(out.audit[0]?.ok).toBe(false);
+    expect(host.all()).toEqual([]);
+  });
+
   it('holds the limits: per turn, interval, one-shot horizon, and the cap on agent jobs', () => {
     const many = Array.from({ length: AGENT_CRON_LIMITS.perTurn + 1 }, (_, i) => `[[CRON_ADD: @daily | j${i} | x]]`).join('\n');
     const perTurn = run(many, fakeHost());
