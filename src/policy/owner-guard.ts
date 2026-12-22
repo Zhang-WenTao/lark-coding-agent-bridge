@@ -55,6 +55,11 @@ export interface RunGuard {
    * what guests may not, by content hash; the hook reads it on every call.
    */
   guestScripts?: string;
+  /**
+   * The profile's list of its own reviewed scripts, by content hash, for a
+   * workspace that pushes itself: there, being the same as upstream says nothing.
+   */
+  reviewedScripts?: string;
   /** The PreToolUse hook script that applies the guard to tool calls. */
   hookScript: string;
   /**
@@ -131,6 +136,8 @@ export function ownerOnlyGuard(opts: {
   chatId?: string;
   /** The profile's `guest-scripts.json`. */
   guestScripts?: string;
+  /** The profile's `guest-reviewed.json`. */
+  reviewedScripts?: string;
   home?: string;
   root?: string;
 }): RunGuard {
@@ -194,6 +201,7 @@ export function ownerOnlyGuard(opts: {
     ],
     notesPattern: `${notesRoot}${NAME_END}`,
     ...(opts.guestScripts ? { guestScripts: opts.guestScripts } : {}),
+    ...(opts.reviewedScripts ? { reviewedScripts: opts.reviewedScripts } : {}),
   };
 }
 
@@ -207,7 +215,7 @@ export function guestRunGuard(
   access: Pick<ProfileAccess, 'guestRoots' | 'guestReadOnlyRoots' | 'guestDeniedTools' | 'guestDeniedCommands'>,
   opts: {
     larkChannelHome: string;
-    /** Whose list of reviewed scripts applies (`profiles/<profile>/guest-scripts.json`). */
+    /** Whose lists of reviewed scripts apply (`profiles/<profile>/guest-scripts.json`, `guest-reviewed.json`). */
     profile: string;
     grantedTools?: readonly string[];
     workspace?: string;
@@ -217,6 +225,7 @@ export function guestRunGuard(
   return ownerOnlyGuard({
     larkChannelHome: opts.larkChannelHome,
     guestScripts: join(opts.larkChannelHome, 'profiles', opts.profile, 'guest-scripts.json'),
+    reviewedScripts: join(opts.larkChannelHome, 'profiles', opts.profile, 'guest-reviewed.json'),
     guestRoots: access.guestRoots ?? [],
     guestReadOnlyRoots: access.guestReadOnlyRoots ?? [],
     deniedTools: access.guestDeniedTools ?? [],
@@ -438,6 +447,7 @@ export function claudeGuardArgs(
         ...(guard.openDirs?.length ? { openDirs: guard.openDirs } : {}),
         ...(guard.notesPattern ? { notesPattern: guard.notesPattern } : {}),
         ...(guard.guestScripts ? { guestScripts: guard.guestScripts } : {}),
+        ...(guard.reviewedScripts ? { reviewedScripts: guard.reviewedScripts } : {}),
       }),
     },
   };

@@ -33,7 +33,9 @@
 //   "notesPattern": "regex" — the knowledge notes tree, read by sub-path only
 //
 // "guestScripts": "/abs/guest-scripts.json" names the list of reviewed scripts
-// opened to these runs by content hash (see `loadPins`).
+// opened to these runs by content hash (see `loadPins`). "reviewedScripts":
+// "/abs/guest-reviewed.json" names the list that replaces "the same as
+// upstream" in a workspace that pushes itself (see guest-reviewed.mjs).
 //
 // The run's own saved tool output (`~/.claude/projects/<p>/<session>/tool-results`,
 // named by the hook's `session_id` and `transcript_path`) is always readable.
@@ -43,10 +45,10 @@
 // it, and the agent is told the same rules in its system prompt.
 
 import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { changedFile, contentHash, loadedBeside, loadReviewed, shadowingModule } from './guest-reviewed.mjs';
 import { afterCd, expansions, lineVariables, simpleCommands, UNKNOWN, withArguments } from './guard-shell.mjs';
 
 const CONTROL = /\blark-channel-bridge\b|\blaunchctl\b|bridge-restart-when-idle|bridge_watchdog/;
@@ -914,10 +916,14 @@ function heredocFiles(cmd, line) {
  * on a remote-tracking branch. Editing it locally, or a local-only commit,
  * makes it the run's text again.
  */
-function upstreamScript(path) {
+function upstreamScript(path, reviewed) {
+  // Where the profile lists its reviewed scripts, only clones of other
+  // people's repositories count, and only their main branch: a workspace that
+  // pushes itself, or a branch the run pushed, is upstream without a review.
+  if (reviewed && !reviewed.upstream.some((dir) => within(path, dir))) return false;
   const git = (...args) => spawnSync('git', ['-C', dirname(path), ...args], { encoding: 'utf8', timeout: 3000 });
   if (git('ls-files', '--error-unmatch', '--', path).status !== 0) return false;
-  for (const ref of ['@{upstream}', 'origin/HEAD', 'origin/dev', 'origin/main', 'origin/master']) {
+  for (const ref of [...(reviewed ? [] : ['@{upstream}']), 'origin/HEAD', 'origin/dev', 'origin/main', 'origin/master']) {
     const diff = git('diff', '--quiet', ref, '--', path);
     if (diff.status === 0) return true;
   }
@@ -1076,6 +1082,7 @@ function scriptRefusal(full, cfg, cwd, depth, known) {
   // Written on this very line: check what the heredocs hold, whichever file it is.
   const written = heredocFiles(full, line);
   const texts = [];
+  const listed = [];
   for (const run of runs) {
     const name = run.path.split('/').pop();
     // A heredoc whose target we cannot read could be any file: check it too.
@@ -1098,7 +1105,11 @@ function scriptRefusal(full, cfg, cwd, depth, known) {
       );
     }
     if (pin) continue;
-    if (!runWritable(run.path, cfg)) continue;
+    if (!runWritable(run.path, cfg)) {
+      // The owner's skill folder links into the workspace: there the run may write.
+      const at = cfg.reviewed ? real(run.path) : run.path;
+      if (at === run.path || !runWritable(at, cfg) || upstreamScript(at, cfg.reviewed)) continue;
+    }
     for (const { path, part } of [{ path: run.path }, ...copiedFrom(run.path, line, cfg)]) {
       const text = readScript(path);
       if (text === undefined) continue;
@@ -1110,15 +1121,30 @@ function scriptRefusal(full, cfg, cwd, depth, known) {
       const touched = privateTo(text, cfg);
       const named = touched?.pin.namedBy.some((p) => real(p) === real(path));
       if (touched && !named) return deny(`脚本里访问了未对外开放的位置：${touched.dir}`, privateHint(touched.pin, cfg));
+      const shell = run.shell ?? /^#!\s*\S*\/(?:env\s+)?(?:ba|z|da|k)?sh\b/.test(text);
+      const check = () =>
+        shell
+          ? decideBash(ownPlace(text, path), inner, run.here, depth + 1, withArguments(new Map(), run.args))
+          : (textRefusal(text, cfg, run.here) ?? modulesRefusal(path, text, cfg, run.here));
+      const entry = path === run.path ? reviewedAt(path, cfg) : undefined;
+      const changed = entry && changedFile(entry, cfg.reviewed);
+      if (entry && !changed) {
+        listed.push({ entry, run, check });
+        continue;
+      }
       if (!named) texts.push(text);
       // Only something taken out of it runs: its other lines are no commands.
-      if (part || upstreamScript(path)) continue;
-      const shell = run.shell ?? /^#!\s*\S*\/(?:env\s+)?(?:ba|z|da|k)?sh\b/.test(text);
-      const refused = shell
-        ? decideBash(ownPlace(text, path), inner, run.here, depth + 1, withArguments(new Map(), run.args))
-        : textRefusal(text, cfg, run.here);
-      if (refused) return refused;
+      if (part || upstreamScript(path, cfg.reviewed)) continue;
+      const refused = check();
+      if (!refused) continue;
+      if (changed) return changedRefusal(changed, path, cfg);
+      return cfg.reviewed && !cfg.refusal && upstreamScript(path) ? unlistedRefusal(path, refused) : refused;
     }
+  }
+  // Reviewed as it is, unless this line changes what runs: then its text counts.
+  for (const { entry, run, check } of listed) {
+    const doubt = listedRefusal(entry, run, line, [...inner.around, ...alongside], texts, cfg);
+    if (doubt && check()) return doubt;
   }
   for (const run of runs) {
     const pin = pinnedAt(run.path, cfg);
@@ -1364,20 +1390,9 @@ function pinRefusal(pin, run, line, texts, cfg) {
   const name = pin.path.split('/').pop();
   // It finds its account file and modules next to itself: a link elsewhere would swap them.
   if (real(dirname(run.path)) !== dirname(real(pin.path))) return deny(`${name} 要按原来的路径运行，不能经别处的链接`, `写成 ${pin.path}，照这样重新执行即可。`);
-  let sha;
-  try {
-    sha = createHash('sha256').update(readFileSync(pin.path)).digest('hex');
-  } catch {
-    return deny(`${pin.path} 读不到，没法核对内容`);
-  }
-  if (sha !== pin.sha256) {
-    return deny(
-      `${pin.path} 的内容和审过的版本不一致：文件改过，护栏里登记的内容哈希（sha256）还没更新，所以非主人发起的轮次先不能跑它`,
-      `这不是账号或权限问题，重试、复制一份或换个写法都没用。停止这一步，${
-        cfg.refusal ? giveUp(cfg) : '告诉用户「脚本刚更新过，要维护方审过并登记新哈希才能用」'
-      }。`,
-    );
-  }
+  const sha = contentHash(pin.path);
+  if (sha === undefined) return deny(`${pin.path} 读不到，没法核对内容`);
+  if (sha !== pin.sha256) return changedRefusal(pin.path, pin.path, cfg);
   // Python looks for modules next to the script first.
   if (/\.py$/.test(pin.path)) {
     const dir = dirname(pin.path);
@@ -1386,6 +1401,11 @@ function pinRefusal(pin, run, line, texts, cfg) {
     );
     if (extra) return deny(`${dir} 里有没审过的模块 ${extra.name}，运行 ${name} 时会先加载它，所以先不能跑`);
   }
+  return lineRefusal(name, line, texts, cfg);
+}
+
+/** Why a line does not run `name` as reviewed: it clears its environment, or other code there may change it first. */
+function lineRefusal(name, line, texts, cfg) {
   for (const { forms } of [...(cfg.around ?? []), line].flatMap(({ list }) => list)) {
     for (const words of forms) {
       if (words[0] === 'unset' || (words.includes('env') && words.some((w) => /^-\w*[iu]/.test(w)))) {
@@ -1401,6 +1421,72 @@ function pinRefusal(pin, run, line, texts, cfg) {
   const code = line.list.flatMap(({ forms }) => forms.flatMap((w) => w.filter((_x, k) => /^-[a-zA-Z]*[ce]$/.test(w[k - 1] ?? ''))));
   if ([...texts, ...code].some((t) => t.includes(name))) {
     return deny(`这条命令里还有别的代码提到 ${name}，没法确认运行的是审过的版本`, `把 ${name} 单独放在一条命令里执行。`);
+  }
+  return null;
+}
+
+/** Refused until the maintainer has registered what `file` holds now. */
+function changedRefusal(file, script, cfg) {
+  return deny(
+    `脚本刚改过，等维护方登记：${file} 的内容和审过的版本不一致（护栏按内容哈希核对），所以非主人发起的轮次先不能跑 ${script.split('/').pop()}`,
+    `这不是账号或权限问题，重试、复制一份或换个写法都没用。停止这一步，${cfg.refusal ? giveUp(cfg) : '告诉用户「脚本刚改过，等维护方登记」'}。`,
+  );
+}
+
+// ── Scripts of a workspace that pushes itself (guest-reviewed.mjs) ─────────
+
+function reviewedAt(path, cfg) {
+  const scripts = cfg.reviewed?.scripts ?? [];
+  if (scripts.length === 0) return undefined;
+  const at = real(path);
+  return scripts.find((s) => real(s.path) === at);
+}
+
+/** Why a listed script does not run as reviewed on this line, or null when it does. */
+function listedRefusal(entry, run, line, lines, texts, cfg) {
+  const name = entry.path.split('/').pop();
+  if (!run.plain) {
+    return deny(
+      `${entry.path} 要按文件直接运行`,
+      `写成 \`${/\.py$/.test(name) ? 'python3 ' : ''}${entry.path} …\`，不要用 source、不要从标准输入喂给解释器，也不要加 -i、-m、-x 这类选项，照这样重新执行即可。`,
+    );
+  }
+  // It finds its modules next to itself: a link elsewhere would swap them.
+  if (real(dirname(run.path)) !== dirname(real(entry.path))) return deny(`${name} 要按原来的路径运行，不能经别处的链接`, `写成 ${entry.path}，照这样重新执行即可。`);
+  const shadow = shadowingModule(entry);
+  if (shadow) return deny(`${shadow} 和 Python 自带的模块同名，运行 ${name} 时会先加载它，所以先不能跑`, '把它改名或移走，再重新执行即可。');
+  const steered = steeredRun({ path: entry.path, envPrefix: '', env: [] }, lines);
+  if (steered) return steered;
+  const files = { ...cfg, pins: [entry.path, ...entry.with].map((path) => ({ path })) };
+  for (const { list } of lines) {
+    for (const { forms, outputs, dirs } of list) {
+      for (const words of forms) {
+        const fixed = writeFenced(words, outputs, dirs, files);
+        if (fixed) return deny(`${fixed.reason}，同一条里再运行 ${name} 就不是审过的版本了`, '去掉改动的那一步，单独运行它。');
+      }
+    }
+  }
+  return lineRefusal(name, line, texts, cfg);
+}
+
+/** A script everyone here could use only because the workspace had pushed it. */
+function unlistedRefusal(path, refused) {
+  return deny(
+    `${path} 没有登记过，按正文检查没通过：${refused.reason}`,
+    '停止这一步，告诉用户「这个脚本要维护方审过、登记后才能给别人用」。',
+  );
+}
+
+/** The files beside a Python script that it loads, checked like the script. */
+function modulesRefusal(path, text, cfg, here, seen = new Set([path])) {
+  if (!path.endsWith('.py')) return null;
+  for (const file of loadedBeside(path, text)) {
+    if (seen.has(file)) continue;
+    seen.add(file);
+    const module = readScript(file);
+    if (typeof module !== 'string' || upstreamScript(file, cfg.reviewed)) continue;
+    const refused = textRefusal(module, cfg, here) ?? modulesRefusal(file, module, cfg, here, seen);
+    if (refused) return refused;
   }
   return null;
 }
@@ -1511,8 +1597,9 @@ function withSessionOutput(cfg, hookInput) {
   };
 }
 
-/** `cfg` with the reviewed scripts of `guest-scripts.json`, which nobody may write here. */
-function withPins(cfg) {
+/** `cfg` with the reviewed scripts of `guest-scripts.json`, which nobody may write here, and `guest-reviewed.json`. */
+function withPins(given) {
+  const cfg = { ...given, reviewed: loadReviewed(given.reviewedScripts, given.home) };
   const pins = loadPins(cfg.guestScripts, cfg.home);
   if (pins.length === 0) return cfg;
   return { ...cfg, pins, rules: [...(cfg.rules ?? []), ...pins.map(({ path }) => ({ path, bash: 'write' }))] };
