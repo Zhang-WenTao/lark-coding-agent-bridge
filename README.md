@@ -517,8 +517,8 @@ When COT is enabled, the bridge splits the process view and final answer into tw
 - Still nothing after that: the bridge says the result didn't get written and asks to be called again.
 - `[[NO_REPLY: reason]]` is for what may not be answered in public (an external group, say): nothing is posted there, and the reason goes to the owner in a DM.
 - The DONE reaction comes only once there is something to read; neither that fallback line nor a withheld answer gets one.
-- A run that leaves background work running gets no extra turn: the asker already sees that it is still going.
-- Runs only bots started, scheduled jobs and follow-ups from background work stay silent as before.
+- A run that leaves background work running gets no extra turn: the asker already sees that it is still going. Once all of that work is over and its last turn wrote no result (just `[[NO_REPLY]]`, or no text), the bridge says under that message that the work ended and nothing was written, without the DONE reaction; not if the agent already posted there itself, nor after `[[NO_REPLY: reason]]`. Turns in between, while work still runs, stay silent.
+- Runs only bots started and scheduled jobs stay silent as before.
 
 **Plain text mode sends only the final answer**: the run posts one message, and while it works only the Typing reaction shows. So by default the message carries just what the agent wrote after its last tool call, the answer it gives once its work is done. Notes between tool calls ("let me check the logs…") and tool lines are left out. The cut follows the event structure, not a guess at the wording.
 

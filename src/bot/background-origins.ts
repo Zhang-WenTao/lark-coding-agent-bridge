@@ -27,6 +27,8 @@ export interface BackgroundOrigin {
   p2p: boolean;
   /** Humans whose messages started the run (a group's notice @-mentions them). */
   requesters: LongRunRequester[];
+  /** A person was told 「出结果后会在这条消息下回复」, and no turn posted here with its own tools. */
+  owed: boolean;
 }
 
 /** Waiting messages per scope. In memory: a restart stops the background work anyway. */
@@ -44,6 +46,11 @@ export class BackgroundOrigins {
     return (this.byScope.get(scope) ?? []).filter((o) => !exceptIds?.has(o.messageId));
   }
 
+  /** A background turn posted here with its own tools: nobody is owed a word any more. */
+  posted(scope: string): void {
+    for (const origin of this.byScope.get(scope) ?? []) origin.owed = false;
+  }
+
   /** Remove and return every waiting message of the scope. */
   take(scope: string): BackgroundOrigin[] {
     const list = this.byScope.get(scope) ?? [];
@@ -59,7 +66,14 @@ export interface ResultLocation {
   sentAt: number;
 }
 
-export type BackgroundOutcome = 'done' | 'stopped';
+/**
+ * How the background work ended: `silent` when its last turn left nothing to
+ * read here, `withheld` when that was `[[NO_REPLY: 原因]]` (the owner heard why).
+ */
+export type BackgroundOutcome = 'done' | 'stopped' | 'silent' | 'withheld';
+
+/** Under a message whose promised result never came (boss, 2026-12-22). */
+export const ENDED_SILENT_TEXT = '后台任务跑完了，没有另写结果。';
 
 /** `17:27「/medium /high …」` — enough to find a message in the chat. */
 export function describeMessage(m: { preview: string; sentAt: number }): string {
@@ -67,7 +81,7 @@ export function describeMessage(m: { preview: string; sentAt: number }): string 
 }
 
 /** What a waiting message is told when its result landed under another message. */
-export function pointerText(outcome: BackgroundOutcome, where: ResultLocation): string {
+export function pointerText(outcome: 'done' | 'stopped', where: ResultLocation): string {
   return outcome === 'done'
     ? `⬇️ 这件事的后台任务已结束，结论见 ${describeMessage(where)}那条消息的回复。`
     : `⏹ 这件事的后台任务已停止，说明见 ${describeMessage(where)}那条消息的回复。`;
@@ -109,6 +123,7 @@ export interface SettleInput {
  * Close out every waiting message once the background work is over. The one
  * whose own follow-up carries the result only gets its 「完成」 (reaction, and
  * a group's long-run @); every other one gets a reply pointing at `where`.
+ * With no result anywhere, those still owed one are told so, without 「完成」.
  * Best-effort: a failed send is logged, never surfaced.
  */
 export async function settleBackgroundOrigins(input: SettleInput): Promise<void> {
@@ -123,9 +138,28 @@ export async function settleBackgroundOrigins(input: SettleInput): Promise<void>
         own,
         msgId: origin.messageId,
       });
-      if (input.outcome === 'done') void addDoneReaction(input.channel, origin.messageId);
+      if (input.outcome === 'withheld') return;
+      const mentions: MentionInfo[] = origin.p2p
+        ? []
+        : origin.requesters.map((r) => ({ key: '', openId: r.openId, ...(r.name ? { name: r.name } : {}) }));
+      const tell = async (text: string): Promise<void> => {
+        try {
+          await input.channel.send(origin.chatId, { text }, { ...sendOpts, ...(mentions.length > 0 ? { mentions } : {}) });
+        } catch (err) {
+          log.warn('run', 'background-pointer-failed', {
+            scope: input.scope,
+            msgId: origin.messageId,
+            err: err instanceof Error ? err.message : String(err),
+          });
+        }
+      };
+      if (input.outcome === 'silent' && origin.owed) {
+        log.warn('outbound', 'background-ended-silent', { scope: input.scope, msgId: origin.messageId });
+        return tell(ENDED_SILENT_TEXT);
+      }
+      if (input.outcome !== 'stopped') void addDoneReaction(input.channel, origin.messageId);
       if (own) {
-        if (input.outcome !== 'done') return;
+        if (input.outcome === 'stopped') return;
         // Its follow-up was a message of its own (that pushed): only a group's
         // requesters still need the @.
         const notice = planLongRunNotice({
@@ -139,22 +173,7 @@ export async function settleBackgroundOrigins(input: SettleInput): Promise<void>
         if (notice) await sendLongRunNotice(input.channel, origin.chatId, notice, sendOpts, input.scope);
         return;
       }
-      const mentions: MentionInfo[] = origin.p2p
-        ? []
-        : origin.requesters.map((r) => ({ key: '', openId: r.openId, ...(r.name ? { name: r.name } : {}) }));
-      try {
-        await input.channel.send(
-          origin.chatId,
-          { text: pointerText(input.outcome, input.where) },
-          { ...sendOpts, ...(mentions.length > 0 ? { mentions } : {}) },
-        );
-      } catch (err) {
-        log.warn('run', 'background-pointer-failed', {
-          scope: input.scope,
-          msgId: origin.messageId,
-          err: err instanceof Error ? err.message : String(err),
-        });
-      }
+      if (input.outcome !== 'silent') await tell(pointerText(input.outcome, input.where));
     }),
   );
 }

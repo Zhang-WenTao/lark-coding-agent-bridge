@@ -3,6 +3,7 @@ import type { LarkChannel } from '@larksuite/channel';
 import {
   BackgroundOrigins,
   backgroundTasksInstruction,
+  ENDED_SILENT_TEXT,
   messagePreview,
   pointerText,
   settleBackgroundOrigins,
@@ -21,6 +22,7 @@ function origin(over: Partial<BackgroundOrigin> = {}): BackgroundOrigin {
     submittedAt: at(17, 16),
     p2p: true,
     requesters: [{ openId: 'ou_owner', name: '王仕龙' }],
+    owed: true,
     ...over,
   };
 }
@@ -141,6 +143,38 @@ describe('settling the wait', () => {
     });
     expect(sent.map((s) => s.opts.replyTo)).toEqual(['om_first']);
     expect(sent[0]!.text).toContain('已停止');
+    expect(reactions).toEqual([]);
+  });
+
+  it('tells each message still owed a result that none was written, and marks only the others done', async () => {
+    const { channel, sent, reactions } = fakeChannel();
+    await settleBackgroundOrigins({
+      channel,
+      scope: 'oc_group:omt_1',
+      origins: [
+        origin({ chatId: 'oc_group', p2p: false, replyInThread: true }),
+        origin({ messageId: 'om_second' }),
+        origin({ messageId: 'om_bot', owed: false }),
+      ],
+      outcome: 'silent',
+      where: second,
+      longRunNoticeMs: 1,
+    });
+    expect(sent.map((s) => [s.opts.replyTo, s.text])).toEqual([
+      ['om_first', ENDED_SILENT_TEXT],
+      ['om_second', ENDED_SILENT_TEXT],
+    ]);
+    expect(sent[0]!.opts).toMatchObject({ replyInThread: true, mentions: [{ openId: 'ou_owner' }] });
+    expect(sent[1]!.opts.mentions).toBeUndefined();
+    expect(reactions).toEqual([{ messageId: 'om_bot', type: 'DONE' }]);
+  });
+
+  it('leaves the chat alone when the result was withheld', async () => {
+    const { channel, sent, reactions } = fakeChannel();
+    await settleBackgroundOrigins({
+      channel, scope: 'oc_dm', origins: [origin(), origin({ messageId: 'om_second' })], outcome: 'withheld', where: second, longRunNoticeMs: 1,
+    });
+    expect(sent).toEqual([]);
     expect(reactions).toEqual([]);
   });
 });

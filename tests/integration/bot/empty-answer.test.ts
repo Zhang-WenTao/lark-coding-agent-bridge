@@ -213,23 +213,123 @@ it('keeps a message sent meanwhile waiting until the answer is out', async () =>
   expect(h.sends()[1]).toContain('第二个答复');
 });
 
-it('leaves a run with background work alone: the chat is told it goes on, and the result follows', async () => {
-  const agent = new LiveAgent([
-    turn({ type: 'background', count: 1 }, say('[[NO_REPLY]]')),
-    [{ type: 'background', count: 0 }, ...turn(say(ANSWER))],
-  ]);
-  const h = await start({ runs: [], agent });
-  await h.ask();
-  // No second turn, and nobody stopped the work.
-  expect(agent.runOptions).toHaveLength(1);
-  expect(agent.sent).toEqual([]);
-  expect(agent.stops).toBe(0);
-  expect(h.sends()).toHaveLength(1);
-  expect(h.sends()[0]).toContain('后台任务在跑');
+describe('a run that ends with background work still running', () => {
+  const WAIT = '后台任务在跑';
+  const ENDED = '后台任务跑完了，没有另写结果';
+  const HERE = { chat_id: 'oc_topic', thread_id: 'omt_1', sender: { id: 'cli_test' } };
+  const NO = say('[[NO_REPLY]]');
+  const waiting = (...middle: AgentEvent[]): AgentEvent[] => turn({ type: 'background', count: 1 }, ...middle);
+  const ends = (...middle: AgentEvent[]): AgentEvent[] => [{ type: 'background', count: 0 }, ...turn(...middle)];
+  const live = async (turns: AgentEvent[][], posted?: object) => {
+    const agent = new LiveAgent(turns);
+    const h = await start({ runs: [], agent, ...(posted ? { posted } : {}) });
+    return {
+      ...h,
+      agent,
+      ended: () => h.inPlace().flatMap((o) => (o.kind === 'send' && o.body.includes(ENDED) ? [o.replyTo] : [])),
+      /** The process's next turn, on its own. */
+      async next() {
+        agent.next();
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      },
+    };
+  };
 
-  agent.next();
-  await waitFor(() => h.sends().length === 2);
-  expect(h.sends()[1]).toContain(ANSWER);
+  it('is left alone: the chat is told it goes on, and the result follows', async () => {
+    const h = await live([waiting(NO), ends(say(ANSWER))]);
+    await h.ask();
+    // No second turn, and nobody stopped the work.
+    expect(h.agent.runOptions).toHaveLength(1);
+    expect(h.agent.sent).toEqual([]);
+    expect(h.agent.stops).toBe(0);
+    expect(h.sends()).toHaveLength(1);
+    expect(h.sends()[0]).toContain(WAIT);
+
+    await h.next();
+    expect(h.sends()).toHaveLength(2);
+    expect(h.sends()[1]).toContain(ANSWER);
+    expect(h.done()).toBe(true);
+  });
+
+  it.each([
+    ['[[NO_REPLY]] after [[NO_REPLY]]', NO, NO],
+    ['[[NO_REPLY]] after a first answer', say('先查着，稍后回'), NO],
+    ['only a title', say('先查着，稍后回'), say(TITLE_ONLY)],
+    ['no text at all', say('先查着，稍后回'), { type: 'background', count: 0 } as AgentEvent],
+  ])('says once, without 「完成」, that nothing was written when the work ends with %s', async (_what, first, last) => {
+    const h = await live([waiting(first), waiting(NO), ends(last)]);
+    await h.ask();
+    // Work goes on after this one: not the end yet.
+    await h.next();
+    expect(h.ended()).toEqual([]);
+
+    await h.next();
+    expect(h.ended()).toEqual(['om_q']);
+    expect(h.sends()).toHaveLength(2);
+    expect(h.done()).toBe(false);
+    expect(h.agent.runOptions).toHaveLength(1);
+    expect(h.agent.sent).toEqual([]);
+  });
+
+  it.each([
+    ['its last turn', [waiting(NO), ends(...sendTool(receipt), NO)]],
+    ['a turn before the last', [waiting(NO), waiting(...sendTool(receipt), NO), ends(NO)]],
+    ['the run', [waiting(...sendTool(receipt), NO), ends(NO)]],
+  ])('adds nothing when %s posted here itself', async (_which, turns) => {
+    const h = await live(turns, HERE);
+    await h.ask();
+    while (turns.length > 0) await h.next();
+    expect(h.sends()).toHaveLength(1);
+    expect(h.done()).toBe(true);
+  });
+
+  it('does not take a post elsewhere for the result', async () => {
+    const h = await live([waiting(NO), ends(...sendTool(receipt), NO)], { ...HERE, chat_id: 'oc_other' });
+    await h.ask();
+    await h.next();
+    expect(h.ended()).toEqual(['om_q']);
+  });
+
+  const WITHHELD = say('[[NO_REPLY: 外部群，按守则不公开回]]');
+  it.each([
+    ['last turn', [waiting(NO), ends(WITHHELD)], 1],
+    ['own answer', [waiting(WITHHELD), ends(NO)], 0],
+  ])('tells only the owner when the %s withholds the result', async (_which, turns, said) => {
+    const h = await live(turns);
+    await h.ask();
+    await h.next();
+    expect(h.sends()).toHaveLength(said);
+    expect(h.ended()).toEqual([]);
+    const dm = h.channel.out.filter((o) => o.kind === 'send' && o.to === 'ou_owner');
+    expect(dm).toHaveLength(1);
+  });
+
+  it('stays quiet at the end when only bots asked', async () => {
+    const h = await live([waiting(say('先查着')), ends(NO)]);
+    await h.ask('om_q', 'app');
+    await h.next();
+    expect(h.ended()).toEqual([]);
+    expect(h.sends()).toHaveLength(1);
+  });
+
+  it('says so once when the work ended before the run was wrapped up', async () => {
+    const h = await live([[...waiting(NO), ...ends(NO)]]);
+    await h.ask();
+    expect(h.ended()).toEqual(['om_q']);
+    expect(h.done()).toBe(false);
+  });
+
+  it('answers under the message that waits when a later one took the process over', async () => {
+    // A bot's message comes in between; the work ends inside its turn, with nothing to say.
+    const h = await live([waiting(say('先查着，稍后回')), ends(NO)]);
+    await h.ask();
+    await h.channel.handlers.message?.(message('om_bot', 'app'));
+    await waitFor(() => h.ended().length > 0);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(h.agent.sent).toHaveLength(1);
+    expect(h.ended()).toEqual(['om_q']);
+    expect(h.sends().join()).not.toContain('结论见');
+  });
 });
 
 /** One process that stays up between turns, like a Claude CLI with background tasks. */

@@ -259,6 +259,7 @@ import {
   messagePreview,
   settleBackgroundOrigins,
   type BackgroundOrigin,
+  type BackgroundOutcome,
   type ResultLocation,
 } from './background-origins';
 import { fetchKnownChats } from './lark-info';
@@ -1901,8 +1902,12 @@ interface BatchRunState {
    * `[[NEW_SESSION…]]` is read from it once the run is over.
    */
   lastRawState?: RunState;
-  /** A background turn already reported the work over (it can beat this run's own wrap-up). */
-  backgroundSettled: boolean;
+  /** How the background work ended, once a background turn said so (it can beat this run's own wrap-up). */
+  backgroundEnd?: BackgroundOutcome;
+  /** It left a person waiting for a result its background work is to bring (see settleAnswer). */
+  resultOwed?: boolean;
+  /** A background turn posted here with its own tools. */
+  postedInBackground?: boolean;
   /**
    * The owner was already @-mentioned for this run (结果提醒主人): a background
    * turn that beats the wrap-up must not leave the `finally` block a second @.
@@ -2834,7 +2839,7 @@ async function submitBatchRun(
   };
   // Close out the messages waiting on this process's background work, now
   // that it is over (see BackgroundOrigins).
-  const settleWaiting = (outcome: 'done' | 'stopped'): Promise<void> => {
+  const settleWaiting = (outcome: BackgroundOutcome): Promise<void> => {
     const origins = backgroundOrigins.take(scope);
     if (origins.length === 0) return Promise.resolve();
     return settleBackgroundOrigins({
@@ -2920,12 +2925,12 @@ async function submitBatchRun(
       { step: 'answer-withheld', scope },
     );
   };
-  /** Whether `raw`'s tools posted where this batch asked. */
-  const postedHere = (raw: RunState): Promise<boolean> =>
+  /** Whether `raw`'s tools posted where this batch asked, or under one of `alsoAsked`. */
+  const postedHere = (raw: RunState, alsoAsked: readonly string[] = []): Promise<boolean> =>
     postedInPlace(channel, raw, {
       chatId,
       ...(threadId ? { threadId } : {}),
-      askedIds: [...supplementTarget.originIds],
+      askedIds: [...supplementTarget.originIds, ...alsoAsked],
       appId: controls.profileConfig.accounts.app.id,
       since: runSubmittedAt,
     });
@@ -2943,12 +2948,19 @@ async function submitBatchRun(
     const state = backgroundTurnState(turn, turnNote || turnCron ? withTurnNotes : filterForPrefs, {
       finalAnswerOnly: !separateFinalReply && answerOnlyReply(replyMode, controls.cfg),
     });
+    let end: BackgroundOutcome = turn.kind === 'stopped' ? 'stopped' : 'done';
     if (state) {
       // The follow-up's byline reports the background turn's own consumption.
       await sendTurnReply(state, turn.kind === 'turn' ? usageLineOf(turn.events) : undefined);
     } else if (turnRaw) {
-      const gap = answerGap(turnRaw, shownState);
-      if (gap.kind === 'withheld') tellOwnerWithheld(gap.reason);
+      const gap = answerGap({ ...turnRaw, background: 0 }, shownState);
+      if (gap.kind === 'withheld') {
+        tellOwnerWithheld(gap.reason);
+        end = 'withheld';
+      } else if (await postedHere(turnRaw, backgroundOrigins.list(scope).map((o) => o.messageId))) {
+        run.postedInBackground = true;
+        backgroundOrigins.posted(scope);
+      } else if (!run.postedInBackground) end = 'silent';
     }
     applyResume(turnResume, 'background-turn');
     // 会话智能压缩: the turn that ends the background work may close the
@@ -2963,11 +2975,12 @@ async function submitBatchRun(
     }
     if (turn.kind === 'turn' && turn.background > 0) return;
     // The work is over: this message's follow-up holds the result; any other
-    // message still waiting on it is pointed here.
-    run.backgroundSettled = true;
+    // message still waiting on it is pointed here. Without a result, each one
+    // that was promised it is told so.
+    run.backgroundEnd = end;
     // 结果提醒主人: the result only now exists, so the owner's @ goes out here.
     const ownerNotifyId = ownerNotifyTarget(controls, chatId);
-    if (ownerNotifyId && turn.kind === 'turn' && !run.ownerNotified) {
+    if (ownerNotifyId && turn.kind === 'turn' && end === 'done' && !run.ownerNotified) {
       run.ownerNotified = true;
       const notice = planOwnerNotice({
         ownerId: ownerNotifyId,
@@ -2977,7 +2990,7 @@ async function submitBatchRun(
       });
       if (notice) await sendLongRunNotice(channel, chatId, notice, sendOpts, scope);
     }
-    await settleWaiting(turn.kind === 'stopped' ? 'stopped' : 'done');
+    await settleWaiting(end);
   };
   return {
     sendOpts,
@@ -3016,7 +3029,8 @@ async function submitBatchRun(
  * or the run posted here itself; otherwise, and when the answer held nothing
  * but markers, the agent is asked once for the words, and if they still don't
  * come the chat is told so. Records what came of it on `run.outcome`. Work still
- * running in the background says so under the message, which is word enough.
+ * running in the background says so under the message, which is word enough
+ * until it ends: `run.resultOwed` holds it to that (see BackgroundOrigins).
  */
 async function settleAnswer(
   deps: RunBatchDeps,
@@ -3042,11 +3056,17 @@ async function settleAnswer(
   };
 
   const gap = answerGap(raw, shownState);
-  if (gap.kind === 'answered') return;
   if (gap.kind === 'withheld') return withhold(gap.reason);
 
   // An auto-resume or a kickoff carries no sender type; the owner's is a person's all the same.
   const personAsked = ownerRun || batch.some((m) => senderTypeOf(m) === 'user');
+  if (backgroundLeft(raw) > 0) {
+    const own = answerGap({ ...raw, background: 0 }, shownState);
+    run.resultOwed = personAsked && !(own.kind === 'no-reply' && (await input.postedHere(raw)));
+    return;
+  }
+  if (gap.kind === 'answered') return;
+
   const botsOnly = batch.every((m) => senderTypeOf(m) === 'bot');
   if (gap.kind === 'no-reply') {
     if (!personAsked) {
@@ -3532,7 +3552,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   const { attachments, batchIds, quoteTargets, quotes } = await resolveBatchInputs(deps);
 
   const { modelPin, autoEffortPlan } = planBatchAutoEffort(deps, { chatId, attachments, quotes });
-  const run: BatchRunState = { backgroundSettled: false, answerIsNewMessage: false };
+  const run: BatchRunState = { answerIsNewMessage: false };
 
   const {
     contextUntilMs,
@@ -3660,7 +3680,10 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     log.fail('stream', err);
   } finally {
     // Someone asked and has nothing to read here: neither 「完成」 nor 「结果见上方回复」.
-    const unanswered = run.outcome === 'missing' || run.outcome === 'withheld';
+    const owed = Boolean(run.resultOwed) && !run.postedInBackground;
+    // The background work beat this wrap-up and brought nothing to read.
+    const endedUnseen = run.backgroundEnd === 'withheld' || (run.backgroundEnd === 'silent' && owed);
+    const unanswered = run.outcome === 'missing' || run.outcome === 'withheld' || endedUnseen;
     runs?.finish(execution.runId);
     activePolicyFingerprints.delete(scope);
     autoEffortPlan?.finish({
@@ -3672,8 +3695,8 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     // Answered, but background tasks the agent started still run: the task
     // isn't over, so 「完成」 (reaction, long-run notice) waits for the
     // background turn that ends them — see deliverBackgroundTurn.
-    const background = run.backgroundSettled ? 0 : backgroundLeft(run.lastRawState);
-    if (run.runTerminal === 'done' && background > 0) {
+    const background = run.backgroundEnd ? 0 : backgroundLeft(run.lastRawState);
+    if (run.runTerminal === 'done' && (background > 0 || endedUnseen)) {
       backgroundOrigins.add(scope, {
         messageId: lastMsg.messageId,
         chatId,
@@ -3683,13 +3706,16 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         submittedAt: runSubmittedAt,
         p2p: mode === 'p2p',
         requesters: humanRequesters(batch),
+        owed,
       });
-      log.info('run', 'done-deferred', { scope, background });
+      if (run.backgroundEnd) void settleWaiting(run.backgroundEnd);
+      else log.info('run', 'done-deferred', { scope, background });
     } else if (run.runTerminal === 'done' && waitingOrigins.length > 0) {
       // This turn ran in the process earlier messages' background work lived
       // in, and that work is over now — its reports were folded into this
-      // turn (or it was stopped here): point those messages at this reply.
-      void settleWaiting('done');
+      // turn (or it was stopped here): point those messages at this reply,
+      // if there is one.
+      void settleWaiting(run.outcome === 'withheld' ? 'withheld' : run.outcome ? 'silent' : 'done');
     }
     if (run.runTerminal === 'done' && background === 0 && !unanswered) void addDoneReaction(channel, lastMsg.messageId);
     if (autoResumer) {
