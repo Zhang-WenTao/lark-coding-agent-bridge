@@ -265,6 +265,7 @@ export async function handleCommentMention(deps: CommentDeps): Promise<void> {
         ? undefined
         : guestRunGuard(controls.profileConfig.access, {
             larkChannelHome: resolveAppPaths({ rootDir: dirname(controls.configPath), profile: controls.profile }).rootDir,
+            profile: controls.profile,
             workspace: cwdRealpath,
           });
       const execution = await deps.executor.submit({

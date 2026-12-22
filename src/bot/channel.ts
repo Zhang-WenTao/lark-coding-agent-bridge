@@ -2190,6 +2190,7 @@ async function prepareBatchPrompt(
     ? undefined
     : guestRunGuard(controls.profileConfig.access, {
         larkChannelHome: paths.appDir,
+        profile: controls.profile,
         grantedTools: grantedToolsFor(
           controls.profileConfig.access.guestToolGrants,
           batch,

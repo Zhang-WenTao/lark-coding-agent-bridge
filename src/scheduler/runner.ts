@@ -261,6 +261,7 @@ function guestJobFence(
   const workspace = restrictedCwd ?? job.cwd ?? deps.workspaces.cwdFor(scopeId) ?? profileConfig.workspaces.default;
   const guestGuard = guestRunGuard(access, {
     larkChannelHome: paths.appDir,
+    profile: deps.controls.profile,
     grantedTools: access.guestToolGrants?.[job.creatorId] ?? [],
     ...(workspace ? { workspace } : {}),
     chatId: job.chatId,

@@ -50,6 +50,11 @@ export interface RunGuard {
    * alone, and the reason and the rules stay unsaid.
    */
   refusal?: string;
+  /**
+   * The profile's list of reviewed scripts guests may run although they read
+   * what guests may not, by content hash; the hook reads it on every call.
+   */
+  guestScripts?: string;
   /** The PreToolUse hook script that applies the guard to tool calls. */
   hookScript: string;
   /**
@@ -124,6 +129,8 @@ export function ownerOnlyGuard(opts: {
   workspace?: string;
   /** The chat the run serves: its own knowledge notes stay readable. */
   chatId?: string;
+  /** The profile's `guest-scripts.json`. */
+  guestScripts?: string;
   home?: string;
   root?: string;
 }): RunGuard {
@@ -186,6 +193,7 @@ export function ownerOnlyGuard(opts: {
       ...(opts.workspace ? [{ path: opts.workspace, readOnly: false }] : []),
     ],
     notesPattern: `${notesRoot}${NAME_END}`,
+    ...(opts.guestScripts ? { guestScripts: opts.guestScripts } : {}),
   };
 }
 
@@ -199,6 +207,8 @@ export function guestRunGuard(
   access: Pick<ProfileAccess, 'guestRoots' | 'guestReadOnlyRoots' | 'guestDeniedTools' | 'guestDeniedCommands'>,
   opts: {
     larkChannelHome: string;
+    /** Whose list of reviewed scripts applies (`profiles/<profile>/guest-scripts.json`). */
+    profile: string;
     grantedTools?: readonly string[];
     workspace?: string;
     chatId?: string;
@@ -206,6 +216,7 @@ export function guestRunGuard(
 ): RunGuard {
   return ownerOnlyGuard({
     larkChannelHome: opts.larkChannelHome,
+    guestScripts: join(opts.larkChannelHome, 'profiles', opts.profile, 'guest-scripts.json'),
     guestRoots: access.guestRoots ?? [],
     guestReadOnlyRoots: access.guestReadOnlyRoots ?? [],
     deniedTools: access.guestDeniedTools ?? [],
@@ -250,6 +261,8 @@ export function restrictedChatGuard(
   const baseOpen = (base.openDirs ?? []).filter((d) => !fencedHere(d.path));
   return {
     ...base,
+    // Scripts opened to guests are not opened here: the chat has its own limits.
+    guestScripts: undefined,
     rules: [
       ...base.rules.map(carve),
       ...paths.map((path): GuardRule => carve({ path, bash: 'any' })),
@@ -424,6 +437,7 @@ export function claudeGuardArgs(
         ...(guard.refusal ? { refusal: guard.refusal } : {}),
         ...(guard.openDirs?.length ? { openDirs: guard.openDirs } : {}),
         ...(guard.notesPattern ? { notesPattern: guard.notesPattern } : {}),
+        ...(guard.guestScripts ? { guestScripts: guard.guestScripts } : {}),
       }),
     },
   };
