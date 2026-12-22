@@ -249,6 +249,18 @@ describe('who is outside our tenant', () => {
     expect(prompt).not.toContain('tenant_partner');
   });
 
+  it('looks the sender up by message id when the push leaves the tenant out', async () => {
+    const h = await createHarness();
+    h.channel.rawClient.im.v1.chat = { get: vi.fn(async () => ({ data: { external: true } })) };
+    Object.assign(h.channel, { fetchRawMessage: vi.fn(async (id: string) => [{ message_id: id, sender: { tenant_key: 'tenant_partner' } }]) });
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.(message({ messageId: 'om_1', senderName: 'Bart', content: '@Bridge any update?', rawSenderType: 'user', tenant: null }));
+    await waitFor(() => h.agent.runOptions.length === 1);
+
+    expect(readSection(h.agent.runOptions[0]?.prompt ?? '', 'bridge_context')).toMatchObject({ chatExternal: true, senderExternal: true });
+  });
+
   it('runs the turn all the same when the group cannot be looked up', async () => {
     const h = await createHarness();
     h.channel.rawClient.im.v1.chat = { get: vi.fn(async () => { throw new Error('no permission'); }) };
@@ -402,7 +414,7 @@ function message(input: {
   senderName?: string;
   rawSenderType?: string;
   /** The sender's tenant; the bot's own is `tenant_ours`. */
-  tenant?: string;
+  tenant?: string | null;
   mentions?: Array<{ key: string; openId?: string; name?: string; isBot?: boolean }>;
 }): NormalizedMessage {
   return {
@@ -427,7 +439,7 @@ function message(input: {
             sender: {
               sender_id: { open_id: input.senderId ?? 'ou_user' },
               sender_type: input.rawSenderType,
-              tenant_key: input.tenant ?? 'tenant_ours',
+              ...(input.tenant === null ? {} : { tenant_key: input.tenant ?? 'tenant_ours' }),
             },
             message: { message_id: input.messageId },
           },

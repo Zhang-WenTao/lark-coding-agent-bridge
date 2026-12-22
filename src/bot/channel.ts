@@ -1744,7 +1744,7 @@ async function intakeEdit(
       undefined,
       isOwnerBatch(controls, [msg], (m) => senderTypeOf(m) === 'bot'),
       undefined,
-      await externalFacts(channel, msg),
+      await externalFacts(channel, [msg]),
     );
     // The run may have wrapped up (or the message been recalled) meanwhile.
     const injected =
@@ -1822,7 +1822,7 @@ async function tryInjectSupplement(deps: {
     undefined,
     isOwnerBatch(controls, [msg], (m) => senderTypeOf(m) === 'bot'),
     undefined,
-    await externalFacts(channel, msg),
+    await externalFacts(channel, [msg]),
   );
   // The run may have wrapped up (or the message been recalled) while
   // attachments were downloading.
@@ -2080,11 +2080,13 @@ function planBatchAutoEffort(
   return { modelPin, autoEffortPlan };
 }
 
-/** What Feishu says about who is outside our tenant, for the prompt of `msg`'s turn. */
-async function externalFacts(channel: LarkChannel, msg: NormalizedMessage): Promise<Parameters<typeof buildPrompt>[9]> {
+/** What Feishu says about who is outside our tenant, for the prompt of this batch's turn. */
+async function externalFacts(channel: LarkChannel, batch: NormalizedMessage[]): Promise<Parameters<typeof buildPrompt>[9]> {
   const hints = externalHints(channel);
-  hints.learn(msg);
-  return msg.chatType === 'p2p' ? { hints } : { chat: await hints.group(msg.chatId), hints };
+  for (const msg of batch) hints.learn(msg);
+  const group = batch.find((m) => m.chatType !== 'p2p')?.chatId;
+  const [chat] = await Promise.all([group ? hints.group(group) : undefined, hints.lookUpSenders(batch)]);
+  return { ...(chat !== undefined ? { chat } : {}), hints };
 }
 
 /**
@@ -2126,7 +2128,7 @@ async function prepareBatchPrompt(
   // so read back what was said around them — see chat-context.ts for which
   // slice each situation gets.
   // Runs alongside the reads below; the answer is needed when the prompt is built.
-  const externalRead = externalFacts(channel, firstMsg);
+  const externalRead = externalFacts(channel, batch);
   const batchNewestMs = Math.max(...batch.map((m) => m.createTime || 0));
   const contextUntilMs = batchNewestMs > 0 ? batchNewestMs : Date.now();
   const contextPlan = planChatContext({

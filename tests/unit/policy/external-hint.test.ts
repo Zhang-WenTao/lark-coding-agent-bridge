@@ -151,6 +151,42 @@ describe('whether a sender is from another tenant', () => {
   });
 });
 
+describe('a pushed message that comes without the sender’s tenant', () => {
+  const withFetch = (fetchRawMessage: (id: string) => Promise<unknown>) => {
+    const fn = vi.fn(fetchRawMessage);
+    const { channel } = channelWith(async () => ({ data: {} }));
+    return { hints: externalHints(Object.assign(channel, { fetchRawMessage: fn }) as unknown as LarkChannel), fetch: fn };
+  };
+
+  it('is looked up by its id, and only then', async () => {
+    const { hints, fetch } = withFetch(async (id) => [{ message_id: id, sender: { tenant_key: id === 'b' ? THEIRS : OURS } }]);
+    const batch = [msg('a', { tenant: OURS }), msg('b', {}), msg('c', {}), msg('d', undefined)];
+    await hints.lookUpSenders(batch);
+    expect(fetch.mock.calls.map(([id]) => id)).toEqual(['b', 'c']);
+    expect(batch.map((m) => hints.sender(m))).toEqual([false, true, false, undefined]);
+  });
+
+  it('stays unknown when that fails too', async () => {
+    const warn = vi.spyOn(log, 'warn').mockImplementation(() => {});
+    const { hints } = withFetch(async () => Promise.reject(new Error('gone')));
+    const one = msg('a', {});
+    await hints.lookUpSenders([one]);
+    expect(hints.sender(one)).toBe('unknown');
+    expect(warn.mock.calls.map(([, event]) => event)).toEqual(['sender-lookup-failed', 'sender-unknown']);
+  });
+
+  it('holds the turn for two seconds at most', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(log, 'warn').mockImplementation(() => {});
+    const { hints } = withFetch(() => new Promise(() => {}));
+    const one = msg('a', {});
+    const done = hints.lookUpSenders([one]);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await done;
+    expect(hints.sender(one)).toBe('unknown');
+  });
+});
+
 describe('people of other tenants in the messages read back', () => {
   it('marks them, and leaves our own colleagues as they are', async () => {
     const { channel } = channelWith(async () => ({ data: {} }));

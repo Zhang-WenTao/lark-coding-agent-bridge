@@ -16,12 +16,14 @@ const RETRY_AFTER_MS = 60_000;
  * agent as plain facts: it blocks nothing, and how to answer is the business of
  * the working directory's own rules. A group's flag comes from
  * `im.v1.chat.get`, asked for on the first message from it; a sender's tenant
- * is in the message itself.
+ * is in the message itself, or looked up by its id when the push left it out.
  */
 export class ExternalHints {
   private readonly groups = new Map<string, { external: boolean; at: number }>();
   private readonly reading = new Map<string, Promise<boolean | undefined>>();
   private readonly retryAt = new Map<string, number>();
+  /** Tenants of pushed messages that came without one, looked up by id. */
+  private readonly lookedUp = new WeakMap<NormalizedMessage, string>();
   /** Our own tenant: the one events are delivered to. */
   private own: string | undefined;
 
@@ -32,7 +34,7 @@ export class ExternalHints {
     const known = this.groups.get(chatId);
     if (known && Date.now() - known.at < GROUP_TTL_MS) return known.external;
     const waited = Date.now() >= (this.retryAt.get(chatId) ?? 0);
-    const read = waited ? await this.readInTime(chatId) : undefined;
+    const read = waited ? await inTime(this.read(chatId)) : undefined;
     if (read !== undefined) return read;
     if (waited) this.retryAt.set(chatId, Date.now() + RETRY_AFTER_MS);
     log.warn('external', 'group-unknown', { chatId, waited, lastKnown: known?.external });
@@ -45,11 +47,30 @@ export class ExternalHints {
    */
   sender(msg: NormalizedMessage): External | undefined {
     this.learn(msg);
-    const raw = msg.raw as { sender?: { tenant_key?: unknown } } | undefined;
-    if (!raw?.sender) return undefined;
-    const external = this.tenant(raw.sender.tenant_key);
+    const sender = rawSender(msg);
+    if (!sender) return undefined;
+    const external = this.tenant(sender.tenant_key || this.lookedUp.get(msg));
     if (external === 'unknown') log.warn('external', 'sender-unknown', { chatId: msg.chatId, msgId: msg.messageId });
     return external;
+  }
+
+  /** Before {@link sender}: fetch the messages whose push left the sender's tenant out. Never throws. */
+  async lookUpSenders(batch: readonly NormalizedMessage[]): Promise<void> {
+    const missing = batch.filter((m) => rawSender(m) && !rawSender(m)?.tenant_key);
+    if (missing.length === 0) return;
+    await inTime(
+      Promise.all(
+        missing.map(async (m) => {
+          try {
+            const [item] = await this.channel.fetchRawMessage(m.messageId);
+            const tenant = (item?.sender as { tenant_key?: unknown } | undefined)?.tenant_key;
+            if (typeof tenant === 'string' && tenant) this.lookedUp.set(m, tenant);
+          } catch (err) {
+            log.warn('external', 'sender-lookup-failed', { msgId: m.messageId, err: err instanceof Error ? err.message : String(err) });
+          }
+        }),
+      ),
+    );
   }
 
   /** Take our own tenant from a pushed message; do this before judging history, which does not carry it. */
@@ -62,18 +83,6 @@ export class ExternalHints {
   tenant(key: unknown): External {
     if (typeof key !== 'string' || !key || !this.own) return 'unknown';
     return key !== this.own;
-  }
-
-  private async readInTime(chatId: string): Promise<boolean | undefined> {
-    let timer: NodeJS.Timeout | undefined;
-    const late = new Promise<undefined>((resolve) => {
-      timer = setTimeout(() => resolve(undefined), LOOKUP_TIMEOUT_MS);
-    });
-    try {
-      return await Promise.race([this.read(chatId), late]);
-    } finally {
-      clearTimeout(timer);
-    }
   }
 
   /** One lookup per group at a time; a late answer still counts for the next message. */
@@ -96,6 +105,23 @@ export class ExternalHints {
     })();
     this.reading.set(chatId, read);
     return read;
+  }
+}
+
+function rawSender(msg: NormalizedMessage): { tenant_key?: unknown } | undefined {
+  return (msg.raw as { sender?: { tenant_key?: unknown } } | undefined)?.sender;
+}
+
+/** The result, or undefined once a turn has waited long enough. */
+async function inTime<T>(work: Promise<T>): Promise<T | undefined> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => resolve(undefined), LOOKUP_TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([work, late]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
