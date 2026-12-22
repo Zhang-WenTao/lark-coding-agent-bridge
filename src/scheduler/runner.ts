@@ -25,6 +25,7 @@ import {
   isOwnerNotifyChat,
 } from '../config/schema';
 import { log } from '../core/logger';
+import { externalHints } from '../policy/external-hint';
 import { canUseDm, canUseGroup } from '../policy/access';
 import type { RunExecutor } from '../runtime/run-executor';
 import type { SessionCatalog } from '../session/catalog';
@@ -422,6 +423,7 @@ async function buildJobPrompt(
   const relevant = store
     ? await findRelevantNotes({ store, scopeId: originScope, ownerPrivate, query: job.prompt }).catch(() => undefined)
     : undefined;
+  const external = job.chatType === 'p2p' ? false : await externalHints(deps.channel).group(job.chatId);
   return [
     ...(knowledge ? [promptSection('bridge_knowledge', knowledge), ''] : []),
     ...(relevant ? [promptSection('relevant_notes', relevant), ''] : []),
@@ -429,6 +431,8 @@ async function buildJobPrompt(
     `[定时任务 ${job.id}]`,
     `本次运行由 bridge 调度器在 ${formatDateTime(firedAt)} 触发（${scheduleLabel(job)}），没有人在旁边等着回答追问。`,
     '请直接完成任务并给出可以直接发到群里的结论；需要澄清的地方按最合理的假设推进，并在结论里说明假设。',
+    ...(external === true ? ['结果要发到的群，飞书标为外部群（群里有其他租户的人）。'] : []),
+    ...(external === 'unknown' ? ['结果要发到的群在飞书里是不是外部群：未知（这次没读到）。'] : []),
     ...(ownerNotifyTarget(deps, job) ? [OWNER_BRIEF_INSTRUCTION] : []),
     '',
     '任务内容：',

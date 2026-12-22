@@ -263,6 +263,7 @@ import {
   type ResultLocation,
 } from './background-origins';
 import { fetchKnownChats } from './lark-info';
+import { externalHints } from '../policy/external-hint';
 import type { AppPaths } from '../config/app-paths';
 import {
   consumeCotEvents,
@@ -1742,6 +1743,8 @@ async function intakeEdit(
       [editSupplementInstruction(msg.messageId)],
       undefined,
       isOwnerBatch(controls, [msg], (m) => senderTypeOf(m) === 'bot'),
+      undefined,
+      await externalFacts(channel, msg),
     );
     // The run may have wrapped up (or the message been recalled) meanwhile.
     const injected =
@@ -1818,6 +1821,8 @@ async function tryInjectSupplement(deps: {
       : [SUPPLEMENT_INSTRUCTION],
     undefined,
     isOwnerBatch(controls, [msg], (m) => senderTypeOf(m) === 'bot'),
+    undefined,
+    await externalFacts(channel, msg),
   );
   // The run may have wrapped up (or the message been recalled) while
   // attachments were downloading.
@@ -2075,6 +2080,13 @@ function planBatchAutoEffort(
   return { modelPin, autoEffortPlan };
 }
 
+/** What Feishu says about who is outside our tenant, for the prompt of `msg`'s turn. */
+async function externalFacts(channel: LarkChannel, msg: NormalizedMessage): Promise<Parameters<typeof buildPrompt>[9]> {
+  const hints = externalHints(channel);
+  hints.learn(msg);
+  return msg.chatType === 'p2p' ? { hints } : { chat: await hints.group(msg.chatId), hints };
+}
+
 /**
  * Everything the agent is told for a batch: the group / topic context around
  * it, the instructions (model switch, guest fence, edits, background work),
@@ -2113,6 +2125,8 @@ async function prepareBatchPrompt(
   // 群聊 / 话题上下文: Feishu only delivers the group messages that @ the bot,
   // so read back what was said around them — see chat-context.ts for which
   // slice each situation gets.
+  // Runs alongside the reads below; the answer is needed when the prompt is built.
+  const externalRead = externalFacts(channel, firstMsg);
   const batchNewestMs = Math.max(...batch.map((m) => m.createTime || 0));
   const contextUntilMs = batchNewestMs > 0 ? batchNewestMs : Date.now();
   const contextPlan = planChatContext({
@@ -2136,9 +2150,11 @@ async function prepareBatchPrompt(
         scope: contextPlan.container === 'thread' ? 'topic' : firstMsg.chatType === 'p2p' ? 'p2p' : 'group',
         window: contextPlan.window,
         ...(fetched.truncated ? { truncated: true } : {}),
-        messages: fetched.messages.map(toPromptContextMessage),
+        messages: fetched.messages.map((m) => toPromptContextMessage(m, externalHints(channel))),
       };
     }
+    const tenantUnknown = chatContext?.messages.filter((m) => m.senderExternal === 'unknown').length ?? 0;
+    if (tenantUnknown > 0) log.warn('external', 'history-sender-unknown', { scope, count: tenantUnknown });
     log.info('chat-context', 'fetched', {
       scope,
       window: contextPlan.window,
@@ -2295,6 +2311,7 @@ async function prepareBatchPrompt(
     knowledgeContext,
     ownerRun,
     relevantNotes,
+    await externalRead,
   );
   log.info('prompt', 'built', {
     promptChars: prompt.length,

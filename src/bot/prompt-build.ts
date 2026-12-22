@@ -1,6 +1,8 @@
 import type { NormalizedMessage } from '@larksuite/channel';
 import {
   buildAgentPrompt,
+  speakerLabel,
+  type BridgePromptExternal,
   type BridgePromptInteractiveCard,
   type BridgePromptKnowledge,
   type BridgePromptMention,
@@ -12,6 +14,7 @@ import type { RelevantNotes } from '../knowledge/relevance';
 import type { LocalAttachment } from '../media/cache';
 import { toPromptAttachment } from '../media/attachment';
 import type { ChatMode } from './chat-mode-cache';
+import type { ExternalHints } from '../policy/external-hint';
 import type { LongRunRequester } from './long-run-notice';
 import type { QuotedContext } from './quote';
 
@@ -38,9 +41,12 @@ export function buildPrompt(
   knowledge?: BridgePromptKnowledge,
   senderIsOwner = false,
   relevantNotes?: RelevantNotes,
+  external?: { chat?: BridgePromptExternal; hints: ExternalHints },
 ): string {
   const first = batch[0];
   if (!first) return '';
+  // Read once per message: a missing tenant is logged each time it is read.
+  const sendersExternal = batch.map((m) => external?.hints.sender(m));
 
   const fileKeys = batch.flatMap((m) => m.resources.map((r) => r.fileKey));
   // When the debounce window merged messages (possibly from several senders —
@@ -48,10 +54,10 @@ export function buildPrompt(
   // so the agent can tell who said what. Single-message batches stay verbatim.
   const annotate = batch.length > 1;
   const texts = batch
-    .map((m) => {
+    .map((m, i) => {
       const text = stripAttachmentRefs(m.content, fileKeys).trim();
       if (!text) return '';
-      return annotate ? `${senderAnnotation(m)} ${text}` : text;
+      return annotate ? `${speakerLabel(m.senderName ?? m.senderId, senderTypeOf(m), sendersExternal[i])} ${text}` : text;
     })
     .filter(Boolean);
   const userPart =
@@ -68,9 +74,11 @@ export function buildPrompt(
     context: {
       chatId: first.chatId,
       chatType: first.chatType,
+      ...(external?.chat !== undefined ? { chatExternal: external.chat } : {}),
       senderId: first.senderId,
       ...(first.senderName ? { senderName: first.senderName } : {}),
       ...(senderType ? { senderType } : {}),
+      ...(sendersExternal[0] !== undefined ? { senderExternal: sendersExternal[0] } : {}),
       ...(botIdentity?.openId ? { botOpenId: botIdentity.openId } : {}),
       senderIsOwner,
       ...(mentions.length > 0 ? { mentions } : {}),
@@ -86,7 +94,7 @@ export function buildPrompt(
     ...(knowledge ? { knowledge } : {}),
     ...(relevantNotes ? { relevantNotes } : {}),
     ...(chatContext ? { chatContext } : {}),
-    quotedMessages: quotes.map(toPromptQuote),
+    quotedMessages: quotes.map((q) => toPromptQuote(q, external?.hints)),
     interactiveCards: batch.map(toPromptInteractiveCard).filter(isDefined),
     attachments: attachments.map(toPromptAttachment),
   });
@@ -118,12 +126,6 @@ export function humanRequesters(batch: NormalizedMessage[]): LongRunRequester[] 
   return batch
     .filter((m) => senderTypeOf(m) === 'user')
     .map((m) => ({ openId: m.senderId, ...(m.senderName ? { name: m.senderName } : {}) }));
-}
-
-function senderAnnotation(msg: NormalizedMessage): string {
-  const name = msg.senderName ?? msg.senderId;
-  const type = senderTypeOf(msg);
-  return type ? `[${name} (${type})]:` : `[${name}]:`;
 }
 
 function mergeMentions(batch: NormalizedMessage[]): BridgePromptMention[] {
@@ -176,23 +178,31 @@ function stripAttachmentRefs(text: string, fileKeys: string[]): string {
   return out.replace(/\n{3,}/g, '\n\n');
 }
 
-function toPromptQuote(q: QuotedContext): BridgePromptQuotedMessage {
+/** For quotes and history: said only when the author is not (known to be) one of ours. */
+function externalAuthor(q: QuotedContext, hints: ExternalHints | undefined): { senderExternal?: true | 'unknown' } {
+  const external = hints?.tenant(q.senderTenant);
+  return external ? { senderExternal: external } : {};
+}
+
+function toPromptQuote(q: QuotedContext, hints?: ExternalHints): BridgePromptQuotedMessage {
   return {
     messageId: q.messageId,
     senderId: q.senderId,
     ...(q.senderName ? { senderName: q.senderName } : {}),
+    ...externalAuthor(q, hints),
     ...(q.createdAt ? { createdAt: q.createdAt } : {}),
     rawContentType: q.rawContentType,
     content: q.content,
   };
 }
 
-export function toPromptContextMessage(q: QuotedContext): BridgePromptContextMessage {
+export function toPromptContextMessage(q: QuotedContext, hints?: ExternalHints): BridgePromptContextMessage {
   return {
     messageId: q.messageId,
     senderId: q.senderId,
     ...(q.senderName ? { senderName: q.senderName } : {}),
     ...(q.senderType ? { senderType: q.senderType } : {}),
+    ...externalAuthor(q, hints),
     ...(q.createdAt ? { createdAt: q.createdAt } : {}),
     rawContentType: q.rawContentType,
     content: q.content,

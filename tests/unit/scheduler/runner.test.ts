@@ -296,6 +296,25 @@ describe('scheduled runs and knowledge', () => {
   });
 });
 
+describe('scheduled runs into an external group', () => {
+  const promptFor = async (get: () => Promise<unknown>, overrides: Partial<ScheduledJob> = {}) => {
+    mocks.startRunFlow.mockResolvedValue(flowEmitting(answer));
+    const deps = makeDeps();
+    (deps as { channel: Record<string, unknown> }).channel.rawClient = { im: { v1: { chat: { get } } } };
+    await runScheduledJob(deps, job(overrides));
+    return mocks.startRunFlow.mock.calls.at(-1)?.[0]?.prompt as string;
+  };
+
+  it('says so, says when it could not be read, and adds nothing for our own groups and private chats', async () => {
+    expect(await promptFor(async () => ({ data: { external: true } }))).toContain('飞书标为外部群');
+    expect(await promptFor(async () => { throw new Error('down'); })).toContain('未知');
+    expect(await promptFor(async () => ({ data: { external: false } }))).not.toContain('外部群');
+    const get = vi.fn(async () => ({ data: { external: true } }));
+    expect(await promptFor(get, { chatType: 'p2p' })).not.toContain('外部群');
+    expect(get).not.toHaveBeenCalled();
+  });
+});
+
 describe('scheduled runs someone else made', () => {
   const GUEST = 'ou_guest';
 

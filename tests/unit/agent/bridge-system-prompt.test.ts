@@ -60,6 +60,13 @@ describe('bridge system prompt bot collaboration rules', () => {
     expect(BRIDGE_SYSTEM_PROMPT).toContain('mentions');
   });
 
+  it('documents the external marks as facts and leaves how to answer to the working directory', () => {
+    expect(BRIDGE_SYSTEM_PROMPT).toContain('chatExternal');
+    expect(BRIDGE_SYSTEM_PROMPT).toContain('senderExternal');
+    expect(BRIDGE_SYSTEM_PROMPT).toContain('(user, 外部)');
+    expect(BRIDGE_SYSTEM_PROMPT).toMatch(/该怎么答，以工作目录的说明文件和守则为准/);
+  });
+
   it('tells the agent not to mimic the batch sender annotation format', () => {
     expect(BRIDGE_SYSTEM_PROMPT).toContain('[名字 (user|bot)]');
     expect(BRIDGE_SYSTEM_PROMPT).toContain('不要模仿');

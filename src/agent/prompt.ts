@@ -6,13 +6,20 @@ export interface BridgePromptMention {
   isBot?: boolean;
 }
 
+/** A fact Feishu reports about tenants; `'unknown'` when it could not be read. */
+export type BridgePromptExternal = boolean | 'unknown';
+
 export interface BridgePromptContext {
   chatId: string;
   chatType: string;
+  /** Feishu marks this group as external (people of other tenants are in it). Groups only. */
+  chatExternal?: BridgePromptExternal;
   senderId: string;
   senderName?: string;
   /** Whether the sender is a human user or another bot ('app' sender). */
   senderType?: 'user' | 'bot';
+  /** The sender's account belongs to another tenant. */
+  senderExternal?: BridgePromptExternal;
   /** The bridge bot's own open_id — "this id is you" for self-identification. */
   botOpenId?: string;
   /** Every message of this turn came from the bot's owner. Gates changes to
@@ -29,6 +36,8 @@ export interface BridgePromptQuotedMessage {
   messageId: string;
   senderId: string;
   senderName?: string;
+  /** Left out when the author is of our own tenant. */
+  senderExternal?: true | 'unknown';
   createdAt?: string;
   rawContentType: string;
   content: string;
@@ -49,6 +58,8 @@ export interface BridgePromptContextMessage {
   senderId: string;
   senderName?: string;
   senderType?: 'user' | 'bot';
+  /** Left out when the author is of our own tenant. */
+  senderExternal?: true | 'unknown';
   createdAt?: string;
   rawContentType: string;
   content: string;
@@ -163,10 +174,24 @@ export function safeJsonStringify(value: unknown): string {
     .replace(/\u2029/g, '\\u2029');
 }
 
+/** What a merged batch's speaker label adds for someone outside our tenant. */
+const EXTERNAL_LABEL = '外部';
+const UNKNOWN_TENANT_LABEL = '租户未知';
+const LABEL_NOTE = `(?:, (?:${EXTERNAL_LABEL}|${UNKNOWN_TENANT_LABEL}))?`;
+
+/** The label in front of each message of a merged batch: `[name (user)]:`, `[name (user, 外部)]:`. */
+export function speakerLabel(name: string, type?: 'user' | 'bot', external?: BridgePromptExternal): string {
+  const note = external === true ? EXTERNAL_LABEL : external === 'unknown' ? UNKNOWN_TENANT_LABEL : undefined;
+  return type ? `[${name} (${note ? `${type}, ${note}` : type})]:` : `[${name}]:`;
+}
+
+const SPEAKER_LABEL_RE = new RegExp(`^\\[([^\\]\\n]{1,80}) \\((user|bot)${LABEL_NOTE}\\)\\]:`, 'gm');
+const SPEAKER_LABEL_LEAD_RE = new RegExp(`${SPEAKER_LABEL_RE.source}\\s*`, 'gm');
+
 /**
  * The user's own words from a prompt built by {@link buildAgentPrompt} — the
- * `text` of its `<user_input>` section, without the `[name (user)]:` speaker
- * labels a merged batch carries. Undefined when the prompt has no such section.
+ * `text` of its `<user_input>` section, without the {@link speakerLabel}s a
+ * merged batch carries. Undefined when the prompt has no such section.
  */
 export function extractUserInputText(prompt: string): string | undefined {
   const open = '<user_input>\n';
@@ -177,7 +202,7 @@ export function extractUserInputText(prompt: string): string | undefined {
   try {
     const parsed = JSON.parse(prompt.slice(start + open.length, end)) as { text?: unknown };
     if (typeof parsed.text !== 'string') return undefined;
-    return parsed.text.replace(/^\[[^\]\n]{1,80} \((?:user|bot)\)\]:\s*/gm, '').trim() || undefined;
+    return parsed.text.replace(SPEAKER_LABEL_LEAD_RE, '').trim() || undefined;
   } catch {
     return undefined;
   }
@@ -196,8 +221,6 @@ export interface BridgePromptRequest {
    */
   mixedSenders: boolean;
 }
-
-const SPEAKER_LABEL_RE = /^\[([^\]\n]{1,80}) \((user|bot)\)\]:/gm;
 
 /**
  * The request and its sender from a prompt built by {@link buildAgentPrompt}.

@@ -14,6 +14,8 @@ export interface QuotedContext {
   /** Human vs bot, derived from the Feishu `sender.sender_type`. Undefined when
    * the source item didn't carry it (single-quote fetch path). */
   senderType?: 'user' | 'bot';
+  /** The sender's tenant, to tell people outside ours. Never put in a prompt. */
+  senderTenant?: string;
   /** ISO timestamp of the quoted message's creation. Empty when SDK can't
    * resolve it from the fetched item. */
   createdAt: string;
@@ -118,6 +120,8 @@ export async function normalizeItemToQuoted(
 ): Promise<QuotedContext | undefined> {
   if (!parent.message_id) return undefined;
   const senderOpenId = parent.sender?.id;
+  // The API sends it; the SDK's type leaves it out.
+  const senderTenant = (parent.sender as { tenant_key?: string } | undefined)?.tenant_key;
   const fakeRaw: RawMessageEvent = {
     sender: { sender_id: { open_id: senderOpenId } },
     message: {
@@ -150,6 +154,7 @@ export async function normalizeItemToQuoted(
       senderId: senderOpenId ?? '',
       senderName: normalized.senderName,
       senderType: mapSenderType(parent.sender?.sender_type),
+      ...(senderTenant ? { senderTenant } : {}),
       createdAt: Number.isFinite(createMs) && createMs > 0
         ? new Date(createMs).toISOString()
         : '',

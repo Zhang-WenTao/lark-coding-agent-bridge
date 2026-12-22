@@ -53,6 +53,7 @@ interface FakeLarkChannel {
           create: ReturnType<typeof vi.fn>;
           delete: ReturnType<typeof vi.fn>;
         };
+        chat?: { get: ReturnType<typeof vi.fn> };
       };
     };
   };
@@ -229,6 +230,37 @@ describe('sender identity in bridge_context', () => {
   });
 });
 
+describe('who is outside our tenant', () => {
+  it('states that the group is external and each merged sender from another tenant', async () => {
+    const h = await createHarness();
+    h.channel.rawClient.im.v1.chat = { get: vi.fn(async () => ({ data: { external: true } })) };
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.(message({ messageId: 'om_1', senderId: 'ou_bart', senderName: 'Bart', content: '@Bridge any update?', rawSenderType: 'user', tenant: 'tenant_partner' }));
+    await h.channel.handlers.message?.(message({ messageId: 'om_2', senderName: '张三', content: '看下这台', rawSenderType: 'user' }));
+    await waitFor(() => h.agent.runOptions.length === 1);
+
+    const prompt = h.agent.runOptions[0]?.prompt ?? '';
+    expect(readSection(prompt, 'bridge_context')).toMatchObject({ chatExternal: true, senderExternal: true });
+    const text = (readSection(prompt, 'user_input') as { text: string }).text;
+    expect(text).toContain('[Bart (user, 外部)]:');
+    expect(text).toContain('[张三 (user)]:');
+    // A fact, not an order, and no tenant ids.
+    expect(prompt).not.toContain('tenant_partner');
+  });
+
+  it('runs the turn all the same when the group cannot be looked up', async () => {
+    const h = await createHarness();
+    h.channel.rawClient.im.v1.chat = { get: vi.fn(async () => { throw new Error('no permission'); }) };
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.(message({ messageId: 'om_1', content: '@Bridge 看下', rawSenderType: 'user' }));
+    await waitFor(() => h.agent.runOptions.length === 1);
+
+    expect(readSection(h.agent.runOptions[0]?.prompt ?? '', 'bridge_context')).toMatchObject({ chatExternal: 'unknown', senderExternal: false });
+  });
+});
+
 async function createHarness(): Promise<{
   tmp: TmpProfile;
   channel: FakeLarkChannel & { handlers: MessageHandlerMap };
@@ -369,6 +401,8 @@ function message(input: {
   senderId?: string;
   senderName?: string;
   rawSenderType?: string;
+  /** The sender's tenant; the bot's own is `tenant_ours`. */
+  tenant?: string;
   mentions?: Array<{ key: string; openId?: string; name?: string; isBot?: boolean }>;
 }): NormalizedMessage {
   return {
@@ -389,9 +423,11 @@ function message(input: {
     ...(input.rawSenderType
       ? {
           raw: {
+            tenant_key: 'tenant_ours',
             sender: {
               sender_id: { open_id: input.senderId ?? 'ou_user' },
               sender_type: input.rawSenderType,
+              tenant_key: input.tenant ?? 'tenant_ours',
             },
             message: { message_id: input.messageId },
           },

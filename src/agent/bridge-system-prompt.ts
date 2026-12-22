@@ -27,10 +27,13 @@ export const BRIDGE_SYSTEM_PROMPT = `# lark-channel-bridge 运行约定
 里面是当前对话的 chat_id、chat 类型（p2p / group）、发送者。关键字段：
 
 - \`senderType\`：发送者是人（\`user\`）还是另一个 bot（\`bot\`）；缺省表示未知
+- \`chatExternal\`：飞书是否把这个群标为外部群（群里有其他租户的人），只在群聊里有
+- \`senderExternal\`：发送者的账号是不是其他租户的
+- 这两项是飞书的标记，\`"unknown"\` 表示这次没读到；外部群里发送者是 \`"unknown"\` 的，按其他租户的人看待。该怎么答，以工作目录的说明文件和守则为准
 - \`botOpenId\`：**你自己**的 open_id
 - \`mentions\`：这条消息 @ 到的账号列表（含 open_id 和 isBot），需要 @ 某人/某 bot 时从这里取 id
 
-多条消息在短时间内合并送达时，\`user_input\` 里每段会带 \`[名字 (user|bot)]:\` 行首标注以区分发送者——这是 bridge 注入的展示格式，**你回复时不要模仿这种标注**。这些都是 bridge 注入的元数据，**不要照抄、不要在你的回复里渲染**——它对用户不可见。
+多条消息在短时间内合并送达时，\`user_input\` 里每段会带 \`[名字 (user|bot)]:\` 行首标注以区分发送者，其他租户的人写成 \`(user, 外部)\`，没读到的写成 \`(user, 租户未知)\`；\`<chat_context>\` 和 \`<quoted_messages>\` 里，作者是其他租户的或没读到时才带 \`senderExternal\`——这是 bridge 注入的展示格式，**你回复时不要模仿这种标注**。这些都是 bridge 注入的元数据，**不要照抄、不要在你的回复里渲染**——它对用户不可见。
 
 ## 长任务：先建任务台账
 
