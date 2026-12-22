@@ -320,24 +320,71 @@ export function finalizeIfRunning(state: RunState): RunState {
  */
 export const NO_REPLY_MARKER = '[[NO_REPLY]]';
 
-/**
- * True when `text` is the marker, or a still-streaming prefix of it. The prefix
- * case keeps a half-arrived `[[NO_` from opening a progress card that would
- * then have to be recalled.
- */
-export function isNoReplyText(text: string): boolean {
-  const t = text.trim();
-  if (!t) return false;
-  return t === NO_REPLY_MARKER || (t.startsWith('[[') && NO_REPLY_MARKER.startsWith(t));
+/** `: 原因` inside the marker; may not hold the closing `]]`. */
+const NO_REPLY_REASON = String.raw`(?:[:：]((?:(?!\]\])[\s\S])*))?`;
+/** The whole text is the marker, closed or cut short. */
+const NO_REPLY_WHOLE = new RegExp(String.raw`^\[\[NO_REPLY\s*${NO_REPLY_REASON}(?:\]\]?)?$`);
+/** The marker on the last line, after other text. */
+const NO_REPLY_LAST_LINE = new RegExp(
+  String.raw`\n[ \t]*\[\[NO_REPLY[ \t]*${NO_REPLY_REASON.replace('[\\s\\S]', '[^\\n]')}(?:\]\]?)?\s*$`,
+);
+/** The start of a marker still arriving on the last line of a stream. */
+const NO_REPLY_PARTIAL = /\n[ \t]*\[\[(?:N(?:O(?:_(?:R(?:E(?:P(?:L)?)?)?)?)?)?)?$/;
+
+/** An answer that asks not to be posted. `reason`: `[[NO_REPLY: 原因]]`, for the owner's eyes only. */
+export interface NoReply {
+  reason?: string;
 }
 
-/** Drop marker-only text (blocks and final text) so every reply path sees an empty answer. */
+/**
+ * Whether `text` asks not to be posted: it is the marker and nothing else
+ * (cut short counts, so a broken one never shows), or it ends on a marker
+ * that gives a reason — whoever wrote that meant none of it for this chat.
+ * Text ending on a plain `[[NO_REPLY]]` line is still an answer; only the
+ * line is dropped (see {@link stripNoReply}).
+ */
+export function noReplyIn(text: string | undefined): NoReply | undefined {
+  const t = text?.trim();
+  if (!t) return undefined;
+  if (t.startsWith('[[') && NO_REPLY_MARKER.startsWith(t)) return {};
+  const whole = NO_REPLY_WHOLE.exec(t);
+  const reason = (whole ?? NO_REPLY_LAST_LINE.exec(t))?.[1]?.replace(/\]$/, '').replace(/\s+/g, ' ').trim();
+  if (reason) return { reason };
+  return whole ? {} : undefined;
+}
+
+/**
+ * True when `text` is not to be posted (see {@link noReplyIn}), or a
+ * still-streaming prefix of the marker. The prefix case keeps a half-arrived
+ * `[[NO_` from opening a progress card that would then have to be recalled.
+ */
+export function isNoReplyText(text: string): boolean {
+  return noReplyIn(text) !== undefined;
+}
+
+/** Drop unposted answers (blocks and final text), and the marker line under the others, for every reply path. */
 export function stripNoReply(state: RunState): RunState {
-  const blocks = state.blocks.filter((b) => !(b.kind === 'text' && isNoReplyText(b.content)));
-  const finalText =
-    state.finalText !== undefined && isNoReplyText(state.finalText) ? undefined : state.finalText;
-  if (blocks.length === state.blocks.length && finalText === state.finalText) return state;
-  return { ...state, blocks, finalText };
+  let changed = false;
+  const strip = (text: string, streaming: boolean): string => {
+    if (isNoReplyText(text)) return '';
+    const kept = text.replace(NO_REPLY_LAST_LINE, '');
+    return streaming ? kept.replace(NO_REPLY_PARTIAL, '') : kept;
+  };
+  const blocks = state.blocks.flatMap((b): Block[] => {
+    if (b.kind !== 'text') return [b];
+    const content = strip(b.content, b.streaming);
+    if (content === b.content) return [b];
+    changed = true;
+    return content.trim() ? [{ ...b, content }] : [];
+  });
+  const finalText = state.finalText !== undefined ? strip(state.finalText, false) || undefined : undefined;
+  if (finalText !== (state.finalText || undefined)) changed = true;
+  if (!changed) return state;
+  // Kept out of the chat for a reason: then not even 「还有后台任务在跑」 goes there.
+  const withheld = [...state.blocks.map((b) => (b.kind === 'text' ? b.content : '')), state.finalText].some(
+    (text) => noReplyIn(text)?.reason,
+  );
+  return { ...state, blocks, finalText, ...(withheld ? { background: 0 } : {}) };
 }
 
 /**
@@ -373,7 +420,7 @@ export function stripSessionMarker(state: RunState): RunState {
   };
 }
 
-/** Agent-side reply markers: `[[NO_REPLY]]` answers, `[[BRIEF…]]`, `[[TITLE…]]`, `[[RESUME_…]]` and a trailing `[[NEW_SESSION…]]`. */
+/** Agent-side reply markers: `[[NO_REPLY…]]` answers, `[[BRIEF…]]`, `[[TITLE…]]`, `[[RESUME_…]]` and a trailing `[[NEW_SESSION…]]`. */
 export function stripControlMarkers(state: RunState): RunState {
   return stripNoReply(stripSessionMarker(state));
 }

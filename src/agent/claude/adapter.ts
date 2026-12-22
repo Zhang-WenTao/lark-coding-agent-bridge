@@ -154,7 +154,9 @@ export class ClaudeAdapter implements AgentAdapter {
     args.push(...guardArgs);
     const settings = mergeHookSettings(
       guardSettings,
-      opts.approvals?.hookCommand
+      opts.textOnly ? textOnlyHookSettings() : undefined,
+      // Nothing to approve when every call is refused: don't bother an admin with a card.
+      opts.approvals?.hookCommand && !opts.textOnly
         ? approvalHookSettings(opts.approvals.hookCommand, opts.approvals.hookTimeoutSec ?? 330)
         : undefined,
     );
@@ -595,6 +597,12 @@ export function approvalHookSettings(command: string, timeoutSec: number): HookS
       PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: timeoutSec }] }],
     },
   };
+}
+
+/** Refuses every tool call (AgentRunOptions.textOnly). Exit code 2 hands the message to the agent. */
+export function textOnlyHookSettings(): HookSettings {
+  const command = `echo "这一轮只写文字，不能调用工具。直接写出回复正文。" >&2; exit 2`;
+  return { hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command }] }] } };
 }
 
 interface HookSettings {

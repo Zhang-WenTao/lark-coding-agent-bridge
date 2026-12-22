@@ -488,6 +488,24 @@ describe('RunExecutor background tasks', () => {
     live.exit();
   });
 
+  it('lets a turn that reads back the last one wait for that process to be gone', async () => {
+    const h = harness({ postDoneExitGraceMs: 2_000 });
+    await h.executor.exited('chat-1');
+    const first = await h.executor.submit({ scopeId: 'chat-1', policy: policy() });
+    const live = h.agent.runs[0]!;
+    live.closeInput();
+    live.emit({ type: 'system', sessionId: 'sess-1' }, done());
+    await collect(first.subscribe());
+
+    let gone = false;
+    const waiting = h.executor.exited('chat-1').then(() => (gone = true));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(gone).toBe(false);
+    live.exit();
+    await waiting;
+    expect(live.stopped).toBe(false);
+  });
+
   it('ends subscriptions at the terminal event without waiting for the process to exit', async () => {
     const h = harness({ postDoneExitGraceMs: 2_000 });
     const execution = await h.executor.submit({ scopeId: 'chat-1', policy: policy() });

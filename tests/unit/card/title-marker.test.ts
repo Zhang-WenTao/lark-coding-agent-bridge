@@ -26,6 +26,9 @@ describe('[[TITLE…]] marker', () => {
     expect(cleanTitle('「kick-off 验证范围」')).toBe('kick-off 验证范围');
     expect(cleanTitle('**三区对比**。')).toBe('三区对比');
     expect(cleanTitle('  多个   空格 ')).toBe('多个 空格');
+    expect(cleanTitle('致谢邮件草稿</br>')).toBe('致谢邮件草稿');
+    expect(cleanTitle('<b>越权</b>初判<br/>')).toBe('越权 初判');
+    expect(cleanTitle('延迟 <5ms 与 a > b')).toBe('延迟 <5ms 与 a > b');
     const long = cleanTitle('三个生产区里只有 prod-us 有一个 pod 处于 Pending 状态');
     expect(long.length).toBeLessThanOrEqual(24);
     expect(long.endsWith('…')).toBe(true);

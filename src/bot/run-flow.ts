@@ -60,6 +60,10 @@ export interface StartRunFlowInput {
   compactWindowTokens?: number;
   /** See AgentRunOptions.runContextFile. */
   runContextFile?: string;
+  /** Continue exactly this conversation instead of the one the scope would resume. */
+  resumeHandle?: string;
+  /** See AgentRunOptions.textOnly. */
+  textOnly?: boolean;
   /**
    * The prompt's `<bridge_knowledge>` section (`full`, exactly as in the
    * prompt) and the stub that replaces it when the conversation the run
@@ -161,8 +165,8 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
   }
 
   const { descriptor } = input.capability;
-  let resumeFrom: string | undefined;
-  if (input.sessionCatalog) {
+  let resumeFrom = input.resumeHandle;
+  if (!resumeFrom && input.sessionCatalog) {
     const catalogEntry = input.sessionCatalog.activeFor({
       scopeId: input.scopeId,
       agentId: input.capability.agentId,
@@ -248,6 +252,7 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
       ...(input.guard ? { guard: input.guard } : {}),
       ...(input.compactWindowTokens ? { compactWindowTokens: input.compactWindowTokens } : {}),
       ...(input.runContextFile ? { runContextFile: input.runContextFile } : {}),
+      ...(input.textOnly ? { textOnly: true } : {}),
       // Adapters without subagents (Codex) ignore it.
       ...(input.profileConfig.preferences.subagentModel ? { subagentModel: input.profileConfig.preferences.subagentModel } : {}),
       actor: { id: input.scope.actorId, ...(input.actorName ? { name: input.actorName } : {}) },

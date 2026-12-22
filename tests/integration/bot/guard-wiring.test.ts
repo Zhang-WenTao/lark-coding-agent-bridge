@@ -172,7 +172,7 @@ async function createHarness(access: Record<string, unknown>): Promise<{
   const sessions = new SessionStore(join(tmp.profile, 'sessions.json'));
   const workspaces = new WorkspaceStore(join(tmp.profile, 'workspaces.json'));
   const agent = new FakeAgentAdapter({
-    events: [{ type: 'done', terminationReason: 'normal' }],
+    events: [{ type: 'text', delta: 'ok' }, { type: 'done', terminationReason: 'normal' }],
   });
   const channel = createFakeLarkChannel();
   sdkMock.channel = channel;

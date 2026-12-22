@@ -510,11 +510,21 @@ Jobs are stored per profile in `jobs.json` (see Data directories).
 
 When COT is enabled, the bridge splits the process view and final answer into two messages. The COT message is for tracing what the agent did, and the agent's notes between tool calls appear only there. The final-answer message carries just what the agent wrote after its last tool call, or the final answer the agent reported on its own (Codex). The cut follows the same rule as plain text mode below: by event structure, not a guess at the wording; an answer of `[[NO_REPLY]]` means no reply. The COT message streams all of the agent's text, so the answer also appears there once.
 
+**Whoever asks gets an answer** (every reply mode): when a run finishes normally but leaves nothing to read in the chat, the bridge does more than add the DONE reaction.
+
+- The answer is empty once its marker lines are off (just a `[[TITLE: …]]`, say): the agent gets one more turn in the same conversation, only to write the text; it cannot call tools in it, and there is at most one.
+- The answer is `[[NO_REPLY]]` and a person started the run: that means silence only if the run already posted in the same chat / topic or right under the question (each message ID in the tool output is looked up; one sent elsewhere, or a failed send, does not count). Otherwise the agent gets the same extra turn, to say in a line what was done and where the result is, or why it is not handled and whom to ask.
+- Still nothing after that: the bridge says the result didn't get written and asks to be called again.
+- `[[NO_REPLY: reason]]` is for what may not be answered in public (an external group, say): nothing is posted there, and the reason goes to the owner in a DM.
+- The DONE reaction comes only once there is something to read; neither that fallback line nor a withheld answer gets one.
+- A run that leaves background work running gets no extra turn: the asker already sees that it is still going.
+- Runs only bots started, scheduled jobs and follow-ups from background work stay silent as before.
+
 **Plain text mode sends only the final answer**: the run posts one message, and while it works only the Typing reaction shows. So by default the message carries just what the agent wrote after its last tool call, the answer it gives once its work is done. Notes between tool calls ("let me check the logs…") and tool lines are left out. The cut follows the event structure, not a guess at the wording.
 
 - A run with no tool calls: all its text, as before.
 - A run that ends before it gets to an answer (stopped on a tool call: `/stop`, an error, a quota pause, the idle timeout): it keeps what the agent said, together with the stop / error / pause notice.
-- An answer of `[[NO_REPLY]]`: no reply. Notes before it used to go out as the reply; they no longer do.
+- An answer of `[[NO_REPLY]]`: no reply (for a run a person started, see "Whoever asks gets an answer" above). Notes before it used to go out as the reply; they no longer do.
 - Follow-up replies from background work get the same treatment: the background-work prefix plus that turn's answer.
 - Codex already posts its final answer apart and always sends just the answer in plain text mode; this setting does not apply to it.
 

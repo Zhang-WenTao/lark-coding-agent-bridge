@@ -70,6 +70,8 @@ export interface SubmitRunInput {
   compactWindowTokens?: number;
   /** See AgentRunOptions.runContextFile. */
   runContextFile?: string;
+  /** See AgentRunOptions.textOnly. */
+  textOnly?: boolean;
   /** See AgentRunOptions.subagentModel. */
   subagentModel?: string;
   /** See AgentRunOptions.accountLineCap. */
@@ -207,6 +209,7 @@ export class RunExecutor {
       ...(input.guard ? { guard: input.guard } : {}),
       ...(input.compactWindowTokens ? { compactWindowTokens: input.compactWindowTokens } : {}),
       ...(input.runContextFile ? { runContextFile: input.runContextFile } : {}),
+      ...(input.textOnly ? { textOnly: true } : {}),
       ...(input.subagentModel ? { subagentModel: input.subagentModel } : {}),
       ...(input.accountLineCap ? { accountLineCap: input.accountLineCap } : {}),
     };
@@ -405,6 +408,15 @@ export class RunExecutor {
   hasLiveProcess(scopeId: string): boolean {
     const live = this.live.get(scopeId);
     return Boolean(live && !live.finishing && !live.session.hasExited);
+  }
+
+  /**
+   * Resolves once `scopeId`'s process, if it is on its way out, is gone. For a
+   * turn submitted right behind the last one, which reads what it wrote.
+   */
+  async exited(scopeId: string): Promise<void> {
+    const live = this.live.get(scopeId);
+    if (live?.finishing) await live.finished;
   }
 
   /** Background tasks `scopeId`'s live process last reported running; 0 without one. */

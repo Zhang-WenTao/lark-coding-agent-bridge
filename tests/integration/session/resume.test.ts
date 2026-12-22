@@ -95,6 +95,16 @@ describe('agent-aware run-flow resume', () => {
     });
   });
 
+  it('continues a named conversation whatever the scope would resume', async () => {
+    const h = await createHarness('claude');
+    h.sessions.set('chat-1', 'scope-session', await realpath(h.tmp.workspace));
+
+    const run = await start(h, { resumeHandle: 'sess-just-ended', textOnly: true });
+
+    expect(run.ok && run.resumeFrom).toBe('sess-just-ended');
+    expect(h.agent.runOptions[0]).toMatchObject({ sessionId: 'sess-just-ended', textOnly: true });
+  });
+
   it('does not resume when the policy fingerprint changes', async () => {
     const h = await createHarness('claude');
     const first = await start(h);
@@ -237,7 +247,7 @@ async function collect(events: AsyncIterable<unknown>): Promise<void> {
   }
 }
 
-async function start(h: Awaited<ReturnType<typeof createHarness>>) {
+async function start(h: Awaited<ReturnType<typeof createHarness>>, extra: Partial<StartRunFlowInput> = {}) {
   const input = {
     scopeId: 'chat-1',
     scope: { source: 'im', chatId: 'chat-1', actorId: 'ou_user' },
@@ -254,6 +264,7 @@ async function start(h: Awaited<ReturnType<typeof createHarness>>) {
     workspaces: h.workspaces,
     executor: h.executor,
     now: 1000,
+    ...extra,
   } satisfies StartRunFlowInput & { sessionCatalog: SessionCatalog };
   return startRunFlow(input);
 }

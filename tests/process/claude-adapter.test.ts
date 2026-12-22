@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { chmod, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -421,6 +422,30 @@ describe('ClaudeAdapter process contract', () => {
     expect(hooks.map((h) => h.matcher)).toEqual(['Bash|Read|Edit|MultiEdit|Write|NotebookEdit|Glob|Grep', '*']);
     // The guard's other flags still reach argv.
     expect(record.argv).toContain('--disallowedTools');
+  });
+
+  it('refuses every tool in a text-only run, without asking for approvals', async () => {
+    const fake = await createFakeClaude({ lines: [{ type: 'result', session_id: 'sess-text' }] });
+    cleanup.push(fake.dir);
+    await collect(
+      new ClaudeAdapter({ binary: fake.path }).run({
+        runId: 'run-text',
+        prompt: 'x',
+        cwd: fake.dir,
+        textOnly: true,
+        approvals: { hookCommand: 'node /opt/hook.mjs tok', hookTimeoutSec: 330, decide: async () => ({ decision: 'deny', reason: 'n/a' }) },
+      }).events,
+    );
+    const record = await readRecord(fake.recordPath);
+    const hooks = (record.settings as { hooks: { PreToolUse: Array<{ matcher: string; hooks: Array<{ command: string }> }> } }).hooks.PreToolUse;
+    expect(hooks).toHaveLength(1);
+    expect(hooks[0]!.matcher).toBe('*');
+    const refused = spawnSync('sh', ['-c', hooks[0]!.hooks[0]!.command], { encoding: 'utf8' });
+    expect(refused.status).toBe(2);
+    expect(refused.stderr).toContain('不能调用工具');
+    // The tools stay declared (`--tools` would throw the prompt cache away).
+    expect(record.argv).not.toContain('--tools');
+    expect(record.argv[record.argv.indexOf('--permission-mode') + 1]).toBe('bypassPermissions');
   });
 
   it('keeps a gated run read-only when no approval hook could be set up', async () => {

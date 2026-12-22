@@ -252,6 +252,7 @@ import {
 import { jobScopeId } from '../scheduler/runner';
 import { readAgentQuota, reportedFiveHourWindow } from '../agent/quota';
 import { planLongRunNotice, sendLongRunNotice } from './long-run-notice';
+import { answerGap, postedInPlace } from './answer-gap';
 import {
   BackgroundOrigins,
   backgroundTasksInstruction,
@@ -1922,6 +1923,10 @@ interface BatchRunState {
    * opposed to landing in the progress card that was created at the start.
    */
   answerIsNewMessage: boolean;
+  /** What the chat was left with once the run was over (see settleAnswer). Unset: the answer went out. */
+  outcome?: 'silent' | 'withheld' | 'missing';
+  /** The turn that wrote the missing answer; its markers count next to the run's own. */
+  answerTurn?: RunState;
 }
 
 /** 过载保护 for a batch. True: the batch stops here (a card may have said why). */
@@ -2457,11 +2462,10 @@ async function submitBatchRun(
   // Alice entry: looked up after the turn starts, so it never delays the reply.
   if (runContextFile) entryTrackerFor(controls.profileConfig.access.entryTracking)?.tagTurn(runContext);
   const runSubmittedAt = Date.now();
-  const flow = await startRunFlow({
+  // What every turn of this batch runs under, the one that writes a missing answer included.
+  const turnInput = {
     scopeId: scope,
     scope: scopeContext,
-    prompt,
-    attachments: attachments.map(toPolicyAttachment),
     access: accessDecision,
     capability,
     profileConfig: controls.profileConfig,
@@ -2469,28 +2473,30 @@ async function submitBatchRun(
     sessionCatalog,
     workspaces,
     executor,
-    now: Date.now(),
     stopGraceMs: getAgentStopGraceMs(controls.cfg),
     ...(runGuard ? { guard: runGuard } : {}),
     ...(restrictedCwd ? { cwd: restrictedCwd } : {}),
     ...(runContextFile ? { runContextFile } : {}),
-    ...(smartSession
+    ...(smartSession ? { compactWindowTokens: smartSession.compactWindowTokens } : {}),
+    ...(firstMsg.senderName ? { actorName: firstMsg.senderName } : {}),
+    ...(gate ? { gate } : {}),
+    onBackgroundTurn: (turn: BackgroundTurn) => run.deliverBackgroundTurn?.(turn) ?? Promise.resolve(),
+  };
+  const flow = await startRunFlow({
+    ...turnInput,
+    prompt,
+    attachments: attachments.map(toPolicyAttachment),
+    now: Date.now(),
+    ...(smartSession && !rotationBlocked
       ? {
-          compactWindowTokens: smartSession.compactWindowTokens,
-          ...(rotationBlocked
-            ? {}
-            : {
-                rotation: {
-                  settings: smartSession,
-                  ...(pendingRotation ? { pending: pendingRotation } : {}),
-                  probe: (handle: string, cwd: string) => probeAgentSession(controls.profileConfig, handle, cwd),
-                },
-              }),
+          rotation: {
+            settings: smartSession,
+            ...(pendingRotation ? { pending: pendingRotation } : {}),
+            probe: (handle: string, cwd: string) => probeAgentSession(controls.profileConfig, handle, cwd),
+          },
         }
       : {}),
-    ...(firstMsg.senderName ? { actorName: firstMsg.senderName } : {}),
     ...(knowledgeDedupe ? { knowledge: knowledgeDedupe } : {}),
-    ...(gate ? { gate } : {}),
     ...(modelPin
       ? { pickLevel: async () => ({ model: modelPin.model }) }
       : autoEffortPlan
@@ -2501,7 +2507,6 @@ async function submitBatchRun(
           },
         }
       : {}),
-    onBackgroundTurn: (turn) => run.deliverBackgroundTurn?.(turn) ?? Promise.resolve(),
     observability: {
       profile: controls.profile,
       agent: capability.agentId,
@@ -2742,7 +2747,7 @@ async function submitBatchRun(
     if (!note && !cron) return state;
     return { ...state, ...(note ? { resume: note } : {}), ...(cron ? { cron } : {}) };
   };
-  const applyResume = (decision: ScheduledResumeDecision | undefined, via: 'run' | 'background-turn'): void => {
+  const applyResume = (decision: ScheduledResumeDecision | undefined, via: 'run' | 'background-turn' | 'answer-turn'): void => {
     if (!decision || !autoResumer) return;
     if (decision.action === 'reject') {
       log.info('auto-resume', 'scheduled-rejected', { scope, reason: decision.reason, via });
@@ -2767,8 +2772,8 @@ async function submitBatchRun(
       });
     }
   };
-  const filterForPrefs = (raw: RunState): RunState => {
-    run.lastRawState = raw;
+  /** `raw` as the chat gets to see it. */
+  const shownState = (raw: RunState): RunState => {
     // Group members can't open the owner's ledger path: hide the line there.
     const shown = mode === 'p2p' ? raw : withoutLedgerLines(raw);
     // English progress notes in a Chinese conversation: hidden, see the helper.
@@ -2779,6 +2784,10 @@ async function submitBatchRun(
       blocks: state.blocks.filter((b) => b.kind !== 'tool'),
       reasoning: { content: '', active: false },
     };
+  };
+  const filterForPrefs = (raw: RunState): RunState => {
+    run.lastRawState = raw;
+    return shownState(raw);
   };
   const cardRenderOptions: RunCardRenderOptions = {
     locale,
@@ -2838,6 +2847,88 @@ async function submitBatchRun(
       longRunNoticeMs: ownerNotifyTarget(controls, chatId) ? undefined : getLongRunNoticeMs(controls.cfg),
     });
   };
+  /** Post the answer of a turn that came after the run's own, under the same message. */
+  const sendTurnReply = async (state: RunState, usage: string | undefined): Promise<void> => {
+    // Its byline does not repeat the run's 「本轮从新会话开始」: that was about the run.
+    const { notice: _runNotice, ...meta } = cardRenderOptions.meta ?? { title: '' };
+    await sendFinalReply({
+      channel,
+      chatId,
+      scope,
+      state: separateFinalReply ? finalAnswerOnlyState(state) : state,
+      replyMode,
+      sendOpts,
+      cardRenderOptions: cardRenderOptions.meta
+        ? { ...cardRenderOptions, meta: { ...meta, usage } }
+        : cardRenderOptions,
+      finalCard: getFinalCardPreference(controls.cfg),
+    });
+  };
+  /**
+   * One more turn in the conversation the run just ended in, text only, at
+   * the same model and effort: the answer it owes (see settleAnswer).
+   * Undefined when it could not start.
+   */
+  const askForAnswer = async (gap: 'empty' | 'no-reply'): Promise<RunState | undefined> => {
+    if (!run.conversationHandle) return undefined;
+    // The conversation is read back from what the last process wrote.
+    await executor.exited(scope);
+    const level = modelPin ? { model: modelPin.model } : run.autoPicked;
+    const next = await startRunFlow({
+      ...turnInput,
+      prompt: runStrings(locale).answerOwedPrompt(gap),
+      attachments: [],
+      now: Date.now(),
+      resumeHandle: run.conversationHandle,
+      textOnly: true,
+      ...(level ? { pickLevel: async () => level } : {}),
+      observability: { profile: controls.profile, agent: capability.agentId, source: 'im', stage: 'answer' },
+    });
+    if (!next.ok) {
+      log.warn('outbound', 'answer-turn-rejected', { scope, code: next.rejectReason.code });
+      return undefined;
+    }
+    const raw = await processAgentStream(
+      next.execution.handle,
+      next.execution.subscribe(),
+      scope,
+      idleTimeoutMs,
+      recordSession,
+      async () => {},
+    );
+    if (raw.terminal !== 'done') return raw;
+    // Marker lines it wrote are decided on this turn, as for a background one.
+    const resume = decideResume(raw);
+    applyResume(resume, 'answer-turn');
+    const cron = cronFor(raw);
+    return { ...raw, ...(resume?.note ? { resume: resume.note } : {}), ...(cron ? { cron } : {}) };
+  };
+  /** `[[NO_REPLY: 原因]]`: nothing goes out here, the owner hears why in private. */
+  const tellOwnerWithheld = (reason: string): void => {
+    log.info('outbound', 'answer-withheld', { scope });
+    const ownerId = controls.botOwnerId;
+    if (!ownerId) {
+      log.warn('outbound', 'answer-withheld-no-owner', { scope });
+      return;
+    }
+    const where = mode === 'p2p' ? '私聊' : (chatName ?? chatId);
+    fireAndForget(
+      channel.send(ownerId, {
+        markdown: runStrings(locale).answerWithheld(where, lastMsg.senderName, here.preview, reason),
+      }),
+      'outbound',
+      { step: 'answer-withheld', scope },
+    );
+  };
+  /** Whether `raw`'s tools posted where this batch asked. */
+  const postedHere = (raw: RunState): Promise<boolean> =>
+    postedInPlace(channel, raw, {
+      chatId,
+      ...(threadId ? { threadId } : {}),
+      askedIds: [...supplementTarget.originIds],
+      appId: controls.profileConfig.accounts.app.id,
+      since: runSubmittedAt,
+    });
   // Turns the agent runs on its own after this reply (a background task it
   // started reported back) go out as a follow-up reply to the same message.
   run.deliverBackgroundTurn = async (turn) => {
@@ -2854,21 +2945,10 @@ async function submitBatchRun(
     });
     if (state) {
       // The follow-up's byline reports the background turn's own consumption.
-      const usage = turn.kind === 'turn' ? usageLineOf(turn.events) : undefined;
-      // Nor does it repeat the run's 「本轮从新会话开始」: that was about the run.
-      const { notice: _runNotice, ...meta } = cardRenderOptions.meta ?? { title: '' };
-      await sendFinalReply({
-        channel,
-        chatId,
-        scope,
-        state: separateFinalReply ? finalAnswerOnlyState(state) : state,
-        replyMode,
-        sendOpts,
-        cardRenderOptions: cardRenderOptions.meta
-          ? { ...cardRenderOptions, meta: { ...meta, usage } }
-          : cardRenderOptions,
-        finalCard: getFinalCardPreference(controls.cfg),
-      });
+      await sendTurnReply(state, turn.kind === 'turn' ? usageLineOf(turn.events) : undefined);
+    } else if (turnRaw) {
+      const gap = answerGap(turnRaw, shownState);
+      if (gap.kind === 'withheld') tellOwnerWithheld(gap.reason);
     }
     applyResume(turnResume, 'background-turn');
     // 会话智能压缩: the turn that ends the background work may close the
@@ -2916,13 +2996,93 @@ async function submitBatchRun(
     canAutoResume,
     locale,
     filterForPrefs,
+    shownState,
     withResume,
     runResumeDecision,
     applyResume,
     cardRenderOptions,
     here,
     settleWaiting,
+    askForAnswer,
+    sendTurnReply,
+    tellOwnerWithheld,
+    postedHere,
   };
+}
+
+/**
+ * See to it that a finished run left its asker with something to read (see
+ * bot/answer-gap). `[[NO_REPLY]]` is silence only when a person did not ask,
+ * or the run posted here itself; otherwise, and when the answer held nothing
+ * but markers, the agent is asked once for the words, and if they still don't
+ * come the chat is told so. Records what came of it on `run.outcome`. Work still
+ * running in the background says so under the message, which is word enough.
+ */
+async function settleAnswer(
+  deps: RunBatchDeps,
+  input: { chatId: string; ownerRun: boolean; run: BatchRunState } & Pick<
+    NonNullable<Awaited<ReturnType<typeof submitBatchRun>>>,
+    | 'sendOpts'
+    | 'locale'
+    | 'shownState'
+    | 'askForAnswer'
+    | 'sendTurnReply'
+    | 'tellOwnerWithheld'
+    | 'postedHere'
+    | 'cardRenderOptions'
+  >,
+): Promise<void> {
+  const { channel, batch, scope } = deps;
+  const { chatId, ownerRun, run, sendOpts, locale, shownState } = input;
+  const raw = run.lastRawState;
+  if (run.runTerminal !== 'done' || !raw) return;
+  const withhold = (reason: string): void => {
+    run.outcome = 'withheld';
+    input.tellOwnerWithheld(reason);
+  };
+
+  const gap = answerGap(raw, shownState);
+  if (gap.kind === 'answered') return;
+  if (gap.kind === 'withheld') return withhold(gap.reason);
+
+  // An auto-resume or a kickoff carries no sender type; the owner's is a person's all the same.
+  const personAsked = ownerRun || batch.some((m) => senderTypeOf(m) === 'user');
+  const botsOnly = batch.every((m) => senderTypeOf(m) === 'bot');
+  if (gap.kind === 'no-reply') {
+    if (!personAsked) {
+      run.outcome = 'silent';
+      return;
+    }
+    if (await input.postedHere(raw)) return;
+  }
+  log.warn('outbound', 'empty-answer', { scope, gap: gap.kind, asked: personAsked ? 'person' : botsOnly ? 'bot' : 'unknown' });
+  if (botsOnly) {
+    run.outcome = 'silent';
+    return;
+  }
+
+  // Until the chat has something to read, the run counts as unanswered.
+  run.outcome = 'missing';
+  const turn = await input.askForAnswer(gap.kind).catch((err: unknown) => {
+    log.fail('outbound', err, { step: 'answer-turn', scope });
+    return undefined;
+  });
+  // Stopped by hand, or by a shutdown that reports the run itself.
+  if (turn?.terminal === 'interrupted') return;
+  if (turn?.terminal === 'done') {
+    const second = answerGap(turn, shownState);
+    if (second.kind === 'withheld') return withhold(second.reason);
+    if (second.kind === 'answered') {
+      await input.sendTurnReply(shownState(finalAnswerState(turn)), input.cardRenderOptions.meta?.usage);
+      run.answerTurn = turn;
+      run.answerIsNewMessage = true;
+      delete run.outcome;
+      log.info('outbound', 'answer-completed', { scope, gap: gap.kind });
+      return;
+    }
+  }
+  log.warn('outbound', 'answer-missing', { scope, gap: gap.kind, terminal: turn?.terminal ?? 'not-started' });
+  await channel.send(chatId, { markdown: runStrings(locale).answerMissing }, sendOpts);
 }
 
 /**
@@ -3443,6 +3603,11 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     cardRenderOptions,
     here,
     settleWaiting,
+    shownState,
+    askForAnswer,
+    sendTurnReply,
+    tellOwnerWithheld,
+    postedHere,
   } = started;
 
   // Add a "Typing" reaction to the triggering message as an instant ack that
@@ -3478,9 +3643,24 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       withResume,
       cardRenderOptions,
     });
+    await settleAnswer(deps, {
+      chatId,
+      ownerRun,
+      run,
+      sendOpts,
+      locale,
+      shownState,
+      askForAnswer,
+      sendTurnReply,
+      tellOwnerWithheld,
+      postedHere,
+      cardRenderOptions,
+    });
   } catch (err) {
     log.fail('stream', err);
   } finally {
+    // Someone asked and has nothing to read here: neither 「完成」 nor 「结果见上方回复」.
+    const unanswered = run.outcome === 'missing' || run.outcome === 'withheld';
     runs?.finish(execution.runId);
     activePolicyFingerprints.delete(scope);
     autoEffortPlan?.finish({
@@ -3511,7 +3691,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       // turn (or it was stopped here): point those messages at this reply.
       void settleWaiting('done');
     }
-    if (run.runTerminal === 'done' && background === 0) void addDoneReaction(channel, lastMsg.messageId);
+    if (run.runTerminal === 'done' && background === 0 && !unanswered) void addDoneReaction(channel, lastMsg.messageId);
     if (autoResumer) {
       if (run.runTerminal === 'paused' && run.runLimit && canAutoResume) {
         void autoResumer.schedule({
@@ -3581,18 +3761,18 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     // run @-mentions the owner with a one-line brief (instead of the long-run
     // notice). Work still running in the background reports when it ends.
     const ownerNotifyId = ownerNotifyTarget(controls, chatId);
-    if (ownerNotifyId && !run.ownerNotified && !(run.runTerminal === 'done' && background > 0)) {
+    if (ownerNotifyId && !run.ownerNotified && !unanswered && !(run.runTerminal === 'done' && background > 0)) {
       run.ownerNotified = true;
       const notice = planOwnerNotice({
         ownerId: ownerNotifyId,
         terminal: run.runTerminal,
-        answerText: answerTextOf(run.lastRawState),
+        answerText: answerTextOf(run.answerTurn ?? run.lastRawState),
         ...(run.runError ? { error: run.runError } : {}),
         requesters: humanRequesters(batch),
       });
       if (notice) void sendLongRunNotice(channel, chatId, notice, sendOpts, scope);
     }
-    const longRunNotice = ownerNotifyId || (run.runTerminal === 'done' && background > 0) ? undefined : planLongRunNotice({
+    const longRunNotice = ownerNotifyId || unanswered || (run.runTerminal === 'done' && background > 0) ? undefined : planLongRunNotice({
       thresholdMs: getLongRunNoticeMs(controls.cfg),
       elapsedMs: Date.now() - runSubmittedAt,
       terminal: run.runTerminal,
@@ -3602,7 +3782,9 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     });
     if (longRunNotice) void sendLongRunNotice(channel, chatId, longRunNotice, sendOpts, scope);
     if (smartSession && run.runTerminal === 'done') {
-      const request = newSessionRequest(stripBriefMarker(answerTextOf(run.lastRawState) ?? ''));
+      const request = [run.lastRawState, run.answerTurn]
+        .map((state) => newSessionRequest(stripBriefMarker(answerTextOf(state) ?? '')))
+        .find(Boolean);
       if (request && background > 0) {
         // Work still running isn't a finished task: closing the conversation
         // now would cut it off from its own results.

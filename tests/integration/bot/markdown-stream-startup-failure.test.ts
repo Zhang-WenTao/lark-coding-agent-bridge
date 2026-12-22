@@ -101,8 +101,8 @@ describe('markdown stream startup failures', () => {
         path: { message_id: 'om_first', reaction_id: 'reaction_1' },
       }),
     );
-    expect(lastMarkdown(h.channel)).toContain('agent 失败');
-    expect(lastMarkdown(h.channel)).toContain('codex exited with code 1');
+    expect(sentMarkdown(h.channel)).toContain('agent 失败');
+    expect(sentMarkdown(h.channel)).toContain('codex exited with code 1');
   });
 
   it('does not wait for the working reaction before draining a failed agent run', async () => {
@@ -118,7 +118,7 @@ describe('markdown stream startup failures', () => {
     await h.channel.handlers.message?.(message('om_second', '第二条'));
     await waitFor(() => h.agent.runOptions.length === 2, 1000);
 
-    expect(lastMarkdown(h.channel)).toContain('agent 失败');
+    expect(sentMarkdown(h.channel)).toContain('agent 失败');
 
     reaction.resolve({ data: { reaction_id: 'reaction_1' } });
     await waitFor(() => h.channel.rawClient.im.v1.messageReaction.delete.mock.calls.length > 0);
@@ -320,7 +320,7 @@ describe('markdown stream startup failures', () => {
   it('runs non-admins ungated by default, with approvals off', async () => {
     const h = await createHarness({
       agentKind: 'claude',
-      events: [[{ type: 'done', terminationReason: 'normal' }]],
+      events: [[{ type: 'text', delta: 'ok' }, { type: 'done', terminationReason: 'normal' }]],
     });
     await startTestBridge(h, testAppPaths(h.tmp));
 
@@ -1192,6 +1192,11 @@ function postTexts(channel: FakeLarkChannel): string[] {
     .map((m) => (m.content as { post?: { zh_cn: { content: Array<Array<{ text: string }>> } } }).post)
     .filter((post) => post !== undefined)
     .map((post) => post.zh_cn.content[0]![0]!.text);
+}
+
+/** Every markdown reply so far: the message behind a failed run gets one of its own. */
+function sentMarkdown(channel: FakeLarkChannel): string {
+  return channel.sent.map((s) => (s.content as { markdown?: string }).markdown ?? '').join('\n');
 }
 
 function lastMarkdown(channel: FakeLarkChannel): string {

@@ -92,6 +92,7 @@ describe('planOwnerNotice', () => {
     expect(planOwnerNotice({ ...base, terminal: 'interrupted' })).toBeUndefined();
     expect(planOwnerNotice({ ...base, terminal: 'paused' })).toBeUndefined();
     expect(planOwnerNotice({ ...base, answerText: '[[NO_REPLY]]' })).toBeUndefined();
+    expect(planOwnerNotice({ ...base, answerText: '[[NO_REPLY: 外部群]]\n[[NEW_SESSION]]' })).toBeUndefined();
     expect(planOwnerNotice({ ...base, answerText: '  ' })).toBeUndefined();
   });
 });

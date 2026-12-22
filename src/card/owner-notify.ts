@@ -1,9 +1,10 @@
 import type { MentionInfo } from '@larksuite/channel';
-import type { Terminal } from './run-state';
+import { noReplyIn, type Terminal } from './run-state';
 import { briefOf, clipBrief as clip, stripBriefMarker } from '../session/brief-marker';
 import { stripResumeMarkers } from './resume-marker';
 import { stripCronMarkers } from './cron-marker';
 import { stripTitleMarker } from './title-marker';
+import { stripNewSessionMarker } from '../session/smart-session';
 import type { LongRunRequester } from '../bot/long-run-notice';
 
 export { briefOf, stripBriefMarker };
@@ -67,7 +68,7 @@ export function planOwnerNotice(input: OwnerNoticeInput): OwnerNotice | undefine
   const failed = input.terminal === 'error' || input.terminal === 'idle_timeout';
   if (input.terminal !== 'done' && !failed) return undefined;
   const answer = input.answerText?.trim();
-  if (!failed && (!answer || answer === '[[NO_REPLY]]')) return undefined;
+  if (!failed && (!answer || noReplyIn(stripTitleMarker(stripBriefMarker(stripNewSessionMarker(answer)))))) return undefined;
   const brief = briefOf(answer) ?? fallbackBrief(answer);
   let text: string;
   if (failed) {

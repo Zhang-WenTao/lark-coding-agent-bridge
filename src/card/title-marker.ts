@@ -38,9 +38,11 @@ export function stripTitleMarker(text: string, streaming = false): string {
   return m ? done.slice(0, m.index) : done;
 }
 
-/** One plain line: no markdown marks, wrapping quotes or closing punctuation; cut at {@link TITLE_MAX}. */
+/** One plain line: no HTML tags, markdown marks, wrapping quotes or closing punctuation; cut at {@link TITLE_MAX}. */
 export function cleanTitle(raw: string): string {
   let title = raw
+    // Titles have come with a stray `</br>` before the closing brackets.
+    .replace(/<\/?[a-z][^<>]*>/gi, ' ')
     .replace(/\s+/g, ' ')
     .replace(/[*_`~#]/g, '')
     .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')

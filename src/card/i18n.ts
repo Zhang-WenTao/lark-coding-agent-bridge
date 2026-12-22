@@ -101,6 +101,12 @@ export interface RunStrings {
   resumeRejectReasons: Record<ResumeRejectReason, string>;
   /** What a task the agent paused on purpose is told when its time comes. */
   scheduledResumePrompt(ledger: string | undefined): string;
+  /** Asks a run that left the chat without an answer for the missing words (bot/answer-gap). */
+  answerOwedPrompt(gap: 'empty' | 'no-reply'): string;
+  /** Said in the run's place when it still has none. */
+  answerMissing: string;
+  /** DM to the owner for `[[NO_REPLY: 原因]]`. */
+  answerWithheld(where: string, who: string | undefined, asked: string, reason: string): string;
   /** Told in the chat when a scheduled resume waits for the 5-hour window (preferences.selfPause). */
   selfPausePostponed(used: number, line: number, at: string): string;
 }
@@ -192,6 +198,17 @@ const zh: RunStrings = {
       ? `请先读任务台账：${ledger}，再核对实际进度（有代码改动的看 git log），从台账的「下一步」继续；已经完成并提交的部分不要重做。`
       : '请从暂停的地方接着做，不要重复已经完成的步骤。') +
     '如果主人在这期间让你停下，或任务其实已经完成，简短说明即可。',
+  answerOwedPrompt: (gap) =>
+    '[bridge 补答] 这不是对方的新消息。' +
+    (gap === 'empty'
+      ? '你上一轮的最终回复只有标记行、没有正文，对方什么都没看到。现在把该说的正文写出来：上一轮已经得出的结论或成稿，写完整。'
+      : '你上一轮只写了 `[[NO_REPLY]]`，但没查到这一轮往当前会话发出过消息，对方还在等。现在用一两句话交代：做完了什么、结果发到哪了，或者为什么不处理、该找谁。') +
+    '如果上一轮已经在当前会话发过结果，只写一句指向它；发到了别处，写一句发到哪了。' +
+    '这一轮只写文字：不要调用工具（会被拒绝），不要重做或重发，不要写 `[[TITLE…]]` 标题行，也不要再只写 `[[NO_REPLY]]`。' +
+    '只有按规定不能在这里公开回的（例如外部群），才写 `[[NO_REPLY: 原因]]`，原因只会私聊发给主人。',
+  answerMissing: '这条的结果没写出来，再叫我一次，我补上。',
+  answerWithheld: (where, who, asked, reason) =>
+    `🔕 **${where}**有条消息我没有公开回复。\n${who ? `${who}：` : ''}${asked ? `「${asked}」\n` : ''}原因：${reason}`,
   selfPausePostponed: (used, line, at) =>
     `⏸ 到了约定的继续时间，但 5 小时额度已用 ${used}%（超过 ${line}% 的自停线），推迟到重置后的 **${at}** 再继续；发 \`/stop\` 可以取消。`,
 };
@@ -284,6 +301,17 @@ const en: RunStrings = {
       ? `Read the task ledger: ${ledger}, check the real progress (git log where code changed), and continue from its next step; do not redo work that is already done and committed. `
       : 'Continue from where you paused without repeating finished steps. ') +
     'If the owner told you to stop in the meantime, or the task is actually done, just say so briefly.',
+  answerOwedPrompt: (gap) =>
+    '[bridge follow-up] This is not a new message from the person. ' +
+    (gap === 'empty'
+      ? 'Your last final reply held only marker lines and no text, so they saw nothing. Write the text now: the conclusion or draft the last turn already reached, in full. '
+      : 'Your last turn ended on just `[[NO_REPLY]]`, but no message from that turn was found in this chat, so they are still waiting. Say in a line or two what was done and where the result went, or why it is not handled and whom to ask. ') +
+    'If the last turn already posted the result in this chat, write one line pointing to it; if it went elsewhere, say where. ' +
+    'Text only this turn: no tool calls (they are refused), do not redo or resend anything, no `[[TITLE…]]` line, and not just `[[NO_REPLY]]` again. ' +
+    'Only when the rules forbid answering here in public (an external group, say) write `[[NO_REPLY: reason]]`; the reason goes to the owner in private.',
+  answerMissing: "The result of this one didn't get written. Ask me again and I'll fill it in.",
+  answerWithheld: (where, who, asked, reason) =>
+    `🔕 I left a message in **${where}** without a public reply.\n${who ? `${who}: ` : ''}${asked ? `"${asked}"\n` : ''}Reason: ${reason}`,
   selfPausePostponed: (used, line, at) =>
     `⏸ Time to resume, but the 5-hour quota is ${used}% used (past the ${line}% self-pause line); postponed to **${at}**, after its reset. Send \`/stop\` to cancel.`,
 };

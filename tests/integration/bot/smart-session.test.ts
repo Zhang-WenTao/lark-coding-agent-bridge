@@ -120,7 +120,7 @@ describe('会话智能压缩 in the IM flow', () => {
         { type: 'text', delta: '还在处理' },
         { type: 'done', sessionId: 'sess-1', terminationReason: 'normal' },
       ],
-      [{ type: 'done', sessionId: 'sess-1', terminationReason: 'normal' }],
+      [{ type: 'text', delta: '第二步好了' }, { type: 'done', sessionId: 'sess-1', terminationReason: 'normal' }],
     ]);
     await startTestBridge(h);
 
@@ -182,7 +182,7 @@ describe('会话智能压缩 close requests across a restart', () => {
     shown.length = 0;
     const h = await createHarness();
     h.sessions.set('oc_chat', 'sess-resumed', h.workspace);
-    h.agent.setEvents([[{ type: 'done', sessionId: 'sess-resumed', terminationReason: 'normal' }]]);
+    h.agent.setEvents([[{ type: 'text', delta: '好' }, { type: 'done', sessionId: 'sess-resumed', terminationReason: 'normal' }]]);
     const appPaths = testAppPaths(h.tmp);
     await writeFile(
       appPaths.rotationsFile,
@@ -235,7 +235,7 @@ async function createHarness(): Promise<{
   const sessions = new SessionStore(join(tmp.profile, 'sessions.json'));
   const workspaces = new WorkspaceStore(join(tmp.profile, 'workspaces.json'));
   const agent = new FakeAgentAdapter({
-    events: [{ type: 'done', terminationReason: 'normal' }],
+    events: [{ type: 'text', delta: 'ok' }, { type: 'done', terminationReason: 'normal' }],
   });
   const channel = createFakeLarkChannel();
   sdkMock.channel = channel;

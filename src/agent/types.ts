@@ -148,6 +148,12 @@ export interface AgentRunOptions {
    */
   compactWindowTokens?: number;
   /**
+   * The agent only writes text: every tool call is refused, while the tools
+   * stay declared so the prompt cache holds. Read when a process is spawned.
+   * Adapters that can't enforce it ignore it; the prompt has to say so too.
+   */
+  textOnly?: boolean;
+  /**
    * File describing who started the current turn and from which chat
    * (policy/run-context.ts), exported to the agent as `LARK_CHANNEL_RUN_CONTEXT`.
    * Stable per scope; the bridge rewrites its content every batch.

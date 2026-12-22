@@ -86,7 +86,8 @@ describe('前缀开话题', () => {
     await startTestBridge(h);
 
     await h.channel.handlers.message?.(message({ messageId: 'om_prefixed', content: '/high 查一下 X' }));
-    await waitFor(() => h.agent.runOptions.length === 1);
+    // Left without an answer, the agent is asked for it once more.
+    await waitFor(() => h.agent.runOptions.length >= 1);
 
     expect(h.channel.sent[0]).toMatchObject({
       chatId: 'oc_topic_chat',
@@ -213,7 +214,7 @@ describe('前缀开话题', () => {
   });
 
   it('runs the message where it was when Feishu gives no topic back', async () => {
-    const h = await createHarness({ chatMode: 'group', agentEvents: [{ type: 'system', sessionId: 'sess-1' }, { type: 'done', terminationReason: 'normal' }] });
+    const h = await createHarness({ chatMode: 'group', agentEvents: [{ type: 'system', sessionId: 'sess-1' }, { type: 'text', delta: 'ok' }, { type: 'done', terminationReason: 'normal' }] });
     await startTestBridge(h);
 
     await h.channel.handlers.message?.(message({ messageId: 'om_no_thread', content: '/high 查一下 X' }));
@@ -400,7 +401,7 @@ async function createHarness(options: {
   const sessions = new SessionStore(join(tmp.profile, 'sessions.json'));
   const workspaces = new WorkspaceStore(join(tmp.profile, 'workspaces.json'));
   const agent = new FakeAgentAdapter({
-    events: options.agentEvents ?? [{ type: 'done', terminationReason: 'normal' }],
+    events: options.agentEvents ?? [{ type: 'text', delta: 'ok' }, { type: 'done', terminationReason: 'normal' }],
   });
   const channel = createFakeLarkChannel(options);
   sdkMock.channel = channel;

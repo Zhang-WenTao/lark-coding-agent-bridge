@@ -412,8 +412,8 @@ describe('topic message quote handling', () => {
   it('opens the progress card at once and recalls it when a Claude run produces no content', async () => {
     // Claude's progress card opens as soon as the run starts so a run that is
     // busy with (hidden) tool calls still shows its card and stop button. When
-    // the run ends without anything to show — e.g. a skill already posted its
-    // own result and the answer is [[NO_REPLY]] — that card is recalled.
+    // the run ends without anything to show, that card is recalled; whoever
+    // asked still hears that the answer is missing (see empty-answer.test.ts).
     const h = await createHarness({
       chatMode: 'group',
       agentEvents: [{ type: 'done', terminationReason: 'normal' }],
@@ -428,7 +428,8 @@ describe('topic message quote handling', () => {
     await waitFor(() => h.channel.recallMessage.mock.calls.length === 1);
 
     expect(h.channel.streams).toHaveLength(1);
-    expect(h.channel.sent).toHaveLength(0);
+    await waitFor(() => h.channel.sent.length === 1);
+    expect(JSON.stringify(h.channel.sent[0]?.content)).toContain('再叫我一次');
   });
 
   it('does not recall when the agent produced real content', async () => {
@@ -645,7 +646,7 @@ describe('merge_forward fetch failure', () => {
     await waitFor(() => h.agent.runOptions.length === 1);
 
     expect(h.agent.runOptions).toHaveLength(1);
-    expect(h.channel.sent).toHaveLength(0);
+    expect(JSON.stringify(h.channel.sent)).not.toContain('重新转发');
   });
 });
 
@@ -691,7 +692,7 @@ async function createHarness(options: {
   const sessions = new SessionStore(join(tmp.profile, 'sessions.json'));
   const workspaces = new WorkspaceStore(join(tmp.profile, 'workspaces.json'));
   const agent = new FakeAgentAdapter({
-    events: options.agentEvents ?? [{ type: 'done', terminationReason: 'normal' }],
+    events: options.agentEvents ?? [{ type: 'text', delta: 'ok' }, { type: 'done', terminationReason: 'normal' }],
   });
   const channel = createFakeLarkChannel(options);
   sdkMock.channel = channel;
