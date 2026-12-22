@@ -1744,7 +1744,7 @@ async function intakeEdit(
       undefined,
       isOwnerBatch(controls, [msg], (m) => senderTypeOf(m) === 'bot'),
       undefined,
-      await externalFacts(channel, [msg]),
+      await externalHints(channel).factsFor([msg]),
     );
     // The run may have wrapped up (or the message been recalled) meanwhile.
     const injected =
@@ -1822,7 +1822,7 @@ async function tryInjectSupplement(deps: {
     undefined,
     isOwnerBatch(controls, [msg], (m) => senderTypeOf(m) === 'bot'),
     undefined,
-    await externalFacts(channel, [msg]),
+    await externalHints(channel).factsFor([msg]),
   );
   // The run may have wrapped up (or the message been recalled) while
   // attachments were downloading.
@@ -2080,15 +2080,6 @@ function planBatchAutoEffort(
   return { modelPin, autoEffortPlan };
 }
 
-/** What Feishu says about who is outside our tenant, for the prompt of this batch's turn. */
-async function externalFacts(channel: LarkChannel, batch: NormalizedMessage[]): Promise<Parameters<typeof buildPrompt>[9]> {
-  const hints = externalHints(channel);
-  for (const msg of batch) hints.learn(msg);
-  const group = batch.find((m) => m.chatType !== 'p2p')?.chatId;
-  const [chat] = await Promise.all([group ? hints.group(group) : undefined, hints.lookUpSenders(batch)]);
-  return { ...(chat !== undefined ? { chat } : {}), hints };
-}
-
 /**
  * Everything the agent is told for a batch: the group / topic context around
  * it, the instructions (model switch, guest fence, edits, background work),
@@ -2128,7 +2119,8 @@ async function prepareBatchPrompt(
   // so read back what was said around them — see chat-context.ts for which
   // slice each situation gets.
   // Runs alongside the reads below; the answer is needed when the prompt is built.
-  const externalRead = externalFacts(channel, batch);
+  const external = externalHints(channel);
+  const externalRead = external.read(batch);
   const batchNewestMs = Math.max(...batch.map((m) => m.createTime || 0));
   const contextUntilMs = batchNewestMs > 0 ? batchNewestMs : Date.now();
   const contextPlan = planChatContext({
@@ -2152,7 +2144,7 @@ async function prepareBatchPrompt(
         scope: contextPlan.container === 'thread' ? 'topic' : firstMsg.chatType === 'p2p' ? 'p2p' : 'group',
         window: contextPlan.window,
         ...(fetched.truncated ? { truncated: true } : {}),
-        messages: fetched.messages.map((m) => toPromptContextMessage(m, externalHints(channel))),
+        messages: fetched.messages.map((m) => toPromptContextMessage(m, external)),
       };
     }
     const tenantUnknown = chatContext?.messages.filter((m) => m.senderExternal === 'unknown').length ?? 0;
@@ -2303,6 +2295,10 @@ async function prepareBatchPrompt(
       })
     : undefined;
 
+  const externalFacts = await external.settle(await externalRead, [
+    ...(chatContext?.messages.map((m) => m.senderExternal) ?? []),
+    ...quotes.map((q) => external.tenant(q.senderTenant)),
+  ]);
   const prompt = buildPrompt(
     batch,
     attachments,
@@ -2313,7 +2309,7 @@ async function prepareBatchPrompt(
     knowledgeContext,
     ownerRun,
     relevantNotes,
-    await externalRead,
+    externalFacts,
   );
   log.info('prompt', 'built', {
     promptChars: prompt.length,

@@ -2,7 +2,6 @@ import type { NormalizedMessage } from '@larksuite/channel';
 import {
   buildAgentPrompt,
   speakerLabel,
-  type BridgePromptExternal,
   type BridgePromptInteractiveCard,
   type BridgePromptKnowledge,
   type BridgePromptMention,
@@ -14,7 +13,7 @@ import type { RelevantNotes } from '../knowledge/relevance';
 import type { LocalAttachment } from '../media/cache';
 import { toPromptAttachment } from '../media/attachment';
 import type { ChatMode } from './chat-mode-cache';
-import type { ExternalHints } from '../policy/external-hint';
+import type { ExternalFacts, ExternalHints } from '../policy/external-hint';
 import type { LongRunRequester } from './long-run-notice';
 import type { QuotedContext } from './quote';
 
@@ -41,7 +40,7 @@ export function buildPrompt(
   knowledge?: BridgePromptKnowledge,
   senderIsOwner = false,
   relevantNotes?: RelevantNotes,
-  external?: { chat?: BridgePromptExternal; hints: ExternalHints },
+  external?: ExternalFacts,
 ): string {
   const first = batch[0];
   if (!first) return '';

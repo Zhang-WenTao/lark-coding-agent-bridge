@@ -109,16 +109,92 @@ describe('whether a group is external', () => {
     expect(await hints.group('oc_1')).toBe(true);
   });
 
-  it('keeps the last known answer when a later lookup fails', async () => {
+  it.each([
+    { was: true, now: true, why: 'an external group stays one' },
+    { was: false, now: 'unknown', why: 'outsiders may have joined since' },
+  ])('says $now when a group known as external=$was is due and cannot be read again: $why', async ({ was, now }) => {
     vi.useFakeTimers();
     vi.spyOn(log, 'warn').mockImplementation(() => {});
     let up = true;
-    const { channel } = channelWith(async () => (up ? { data: { external: true } } : Promise.reject(new Error('down'))));
+    const { channel } = channelWith(async () => (up ? { data: { external: was } } : Promise.reject(new Error('down'))));
     const hints = externalHints(channel);
-    expect(await hints.group('oc_1')).toBe(true);
+    expect(await hints.group('oc_1')).toBe(was);
     up = false;
-    vi.advanceTimersByTime(31 * 60_000);
-    expect(await hints.group('oc_1')).toBe(true);
+    vi.advanceTimersByTime(29 * 60_000);
+    expect(await hints.group('oc_1')).toBe(was);
+    vi.advanceTimersByTime(2 * 60_000);
+    expect(await hints.group('oc_1')).toBe(now);
+  });
+});
+
+describe('an outsider seen in a group remembered as not external', () => {
+  const ours = () => msg('a', { tenant: OURS });
+  const theirs = () => msg('b', { tenant: THEIRS });
+  const setup = async (answers: Array<boolean | Error>) => {
+    const { channel, get } = channelWith(async () => {
+      const next = answers.shift();
+      if (next === undefined || next instanceof Error) throw next ?? new Error('asked too often');
+      return { data: { external: next } };
+    });
+    const hints = externalHints(channel);
+    await hints.group('oc_1');
+    vi.advanceTimersByTime(60_000);
+    return { hints, get };
+  };
+
+  it('has the group read again at once, for the asker or for someone in the messages around', async () => {
+    vi.useFakeTimers();
+    const asker = await setup([false, true]);
+    expect((await asker.hints.factsFor([ours(), theirs()])).chat).toBe(true);
+    expect(asker.get).toHaveBeenCalledTimes(2);
+
+    const around = await setup([false, true]);
+    const facts = await around.hints.read([ours()]);
+    expect(facts.chat).toBe(false);
+    expect((await around.hints.settle(facts, [undefined, 'unknown', true])).chat).toBe(true);
+  });
+
+  it('says unknown when that cannot be read, to the next colleague too', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(log, 'warn').mockImplementation(() => {});
+    const { hints } = await setup([false, new Error('down')]);
+    expect((await hints.factsFor([theirs()])).chat).toBe('unknown');
+    expect((await hints.factsFor([ours()])).chat).toBe('unknown');
+  });
+
+  it('leaves a remembered answer alone when only colleagues are seen, and does not ask twice in one turn', async () => {
+    vi.useFakeTimers();
+    const calm = await setup([false]);
+    expect((await calm.hints.factsFor([ours()])).chat).toBe(false);
+    expect(calm.get).toHaveBeenCalledTimes(1);
+
+    // Read in this very turn: that is Feishu's answer, whoever is in the group.
+    const { channel, get } = channelWith(async () => ({ data: { external: false } }));
+    expect((await externalHints(channel).factsFor([theirs()])).chat).toBe(false);
+    expect(get).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps to two seconds altogether when both the sender and the group have to be looked up', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(log, 'warn').mockImplementation(() => {});
+    let calls = 0;
+    const { channel } = channelWith(() => (calls++ === 0 ? Promise.resolve({ data: { external: false } }) : new Promise(() => {})));
+    Object.assign(channel, { fetchRawMessage: () => new Promise((resolve) => setTimeout(() => resolve([{ sender: { tenant_key: THEIRS } }]), 1_500)) });
+    const hints = externalHints(channel);
+    await hints.group('oc_1');
+    vi.advanceTimersByTime(60_000);
+    let chat: unknown;
+    void hints.factsFor([msg('a', {})]).then((facts) => (chat = facts.chat));
+    await vi.advanceTimersByTimeAsync(1_990);
+    expect(chat).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(20);
+    expect(chat).toBe('unknown');
+  });
+
+  it('has no group to read in a private chat', async () => {
+    const { channel, get } = channelWith(async () => ({ data: { external: true } }));
+    expect(await externalHints(channel).factsFor([msg('a', { tenant: THEIRS }, 'p2p')])).not.toHaveProperty('chat');
+    expect(get).not.toHaveBeenCalled();
   });
 });
 

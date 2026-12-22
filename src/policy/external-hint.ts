@@ -11,6 +11,20 @@ const LOOKUP_TIMEOUT_MS = 2_000;
 /** After a failed or late lookup, turns go on without waiting for this long. */
 const RETRY_AFTER_MS = 60_000;
 
+/** What a turn is told: the group's flag (none in a private chat), and the hints to judge senders by. */
+export interface ExternalFacts {
+  chat?: External;
+  hints: ExternalHints;
+}
+
+/** {@link ExternalFacts} read, not yet checked against the people seen in the conversation. */
+export interface ExternalReading extends ExternalFacts {
+  batch: readonly NormalizedMessage[];
+  /** When the reading began, and what is left of the time a turn may wait. */
+  since: number;
+  waitMs: number;
+}
+
 /**
  * Who in a conversation is outside our tenant (外部群 / 外部联系人), told to the
  * agent as plain facts: it blocks nothing, and how to answer is the business of
@@ -29,16 +43,51 @@ export class ExternalHints {
 
   constructor(private readonly channel: LarkChannel) {}
 
-  /** Whether Feishu marks the group as external. Never throws, and never holds a turn for long. */
-  async group(chatId: string): Promise<External> {
+  /** Everything a turn needs when its batch is all there is to see (a supplement, an edit). */
+  async factsFor(batch: readonly NormalizedMessage[]): Promise<ExternalFacts> {
+    return this.settle(await this.read(batch), []);
+  }
+
+  /** Start reading for a batch; {@link settle} it once the messages around are known. Never throws. */
+  async read(batch: readonly NormalizedMessage[]): Promise<ExternalReading> {
+    for (const msg of batch) this.learn(msg);
+    const since = Date.now();
+    const chatId = groupOf(batch);
+    const [chat] = await Promise.all([chatId ? this.group(chatId) : undefined, this.lookUpSenders(batch)]);
+    const waitMs = Math.max(0, LOOKUP_TIMEOUT_MS - (Date.now() - since));
+    return { ...(chat !== undefined ? { chat } : {}), hints: this, batch, since, waitMs };
+  }
+
+  /**
+   * An outsider in a group remembered as not external means the memory is out
+   * of date: forget it and ask again. An answer from this very turn stands —
+   * that is what Feishu says. `around`: authors of history and quotes.
+   */
+  async settle(reading: ExternalReading, around: ReadonlyArray<External | undefined>): Promise<ExternalFacts> {
+    const { chat, batch, since, waitMs } = reading;
+    const facts: ExternalFacts = { ...(chat !== undefined ? { chat } : {}), hints: this };
+    const chatId = groupOf(batch);
+    if (chat !== false || !chatId) return facts;
+    if (!around.includes(true) && !batch.some((m) => this.judge(m) === true)) return facts;
+    if ((this.groups.get(chatId)?.at ?? 0) >= since) return facts;
+    this.groups.delete(chatId);
+    return { ...facts, chat: await this.group(chatId, waitMs) };
+  }
+
+  /**
+   * Whether Feishu marks the group as external. Never throws, and never holds
+   * a turn for long. When it is due and cannot be read, only "external" is
+   * still taken for true: people of other tenants may have joined since.
+   */
+  async group(chatId: string, timeoutMs = LOOKUP_TIMEOUT_MS): Promise<External> {
     const known = this.groups.get(chatId);
     if (known && Date.now() - known.at < GROUP_TTL_MS) return known.external;
     const waited = Date.now() >= (this.retryAt.get(chatId) ?? 0);
-    const read = waited ? await inTime(this.read(chatId)) : undefined;
+    const read = waited ? await inTime(this.readGroup(chatId), timeoutMs) : undefined;
     if (read !== undefined) return read;
     if (waited) this.retryAt.set(chatId, Date.now() + RETRY_AFTER_MS);
     log.warn('external', 'group-unknown', { chatId, waited, lastKnown: known?.external });
-    return known?.external ?? 'unknown';
+    return known?.external || 'unknown';
   }
 
   /**
@@ -47,11 +96,14 @@ export class ExternalHints {
    */
   sender(msg: NormalizedMessage): External | undefined {
     this.learn(msg);
-    const sender = rawSender(msg);
-    if (!sender) return undefined;
-    const external = this.tenant(sender.tenant_key || this.lookedUp.get(msg));
+    const external = this.judge(msg);
     if (external === 'unknown') log.warn('external', 'sender-unknown', { chatId: msg.chatId, msgId: msg.messageId });
     return external;
+  }
+
+  private judge(msg: NormalizedMessage): External | undefined {
+    const sender = rawSender(msg);
+    return sender ? this.tenant(sender.tenant_key || this.lookedUp.get(msg)) : undefined;
   }
 
   /** Before {@link sender}: fetch the messages whose push left the sender's tenant out. Never throws. */
@@ -86,7 +138,7 @@ export class ExternalHints {
   }
 
   /** One lookup per group at a time; a late answer still counts for the next message. */
-  private read(chatId: string): Promise<boolean | undefined> {
+  private readGroup(chatId: string): Promise<boolean | undefined> {
     const running = this.reading.get(chatId);
     if (running) return running;
     const read = (async () => {
@@ -108,15 +160,19 @@ export class ExternalHints {
   }
 }
 
+function groupOf(batch: readonly NormalizedMessage[]): string | undefined {
+  return batch.find((m) => m.chatType !== 'p2p')?.chatId;
+}
+
 function rawSender(msg: NormalizedMessage): { tenant_key?: unknown } | undefined {
   return (msg.raw as { sender?: { tenant_key?: unknown } } | undefined)?.sender;
 }
 
 /** The result, or undefined once a turn has waited long enough. */
-async function inTime<T>(work: Promise<T>): Promise<T | undefined> {
+async function inTime<T>(work: Promise<T>, timeoutMs = LOOKUP_TIMEOUT_MS): Promise<T | undefined> {
   let timer: NodeJS.Timeout | undefined;
   const late = new Promise<undefined>((resolve) => {
-    timer = setTimeout(() => resolve(undefined), LOOKUP_TIMEOUT_MS);
+    timer = setTimeout(() => resolve(undefined), timeoutMs);
   });
   try {
     return await Promise.race([work, late]);
